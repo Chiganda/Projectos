@@ -1,4 +1,3 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
@@ -9,7 +8,7 @@ $pageTitle = 'Configurações do Sistema';
 $mensagem = '';
 $tipoMensagem = 'success';
 
-$baseUrl = '/TCC-VMC/sisclinic-vmc';
+$baseUrl = BASE_URL;
 
 $uploadDir = __DIR__ . '/../public/uploads/logotipos/';
 $uploadUrl = $baseUrl . '/public/uploads/logotipos/';
@@ -205,43 +204,78 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $pdo->beginTransaction();
 
+        $idUtilizador = (int)($_SESSION['id_utilizador'] ?? 0);
+
+        // Logótipo actual (o ficheiro antigo só é apagado depois do commit).
         $stmt = $pdo->prepare("
-            UPDATE configuracoes
-            SET valor = ?,
-                atualizado_por = ?
-            WHERE chave = ?
+            SELECT valor
+            FROM configuracoes
+            WHERE chave = 'logotipo'
+        ");
+        $stmt->execute();
+        $logotipoAntigo = trim((string)$stmt->fetchColumn());
+
+        // A chave é única na tabela: INSERT ... ON DUPLICATE KEY UPDATE grava
+        // sempre (cria a chave se não existir). A coluna "grupo" é obrigatória.
+        $grupos = [
+            'nome_instituicao' => 'instituicao',
+            'endereco'         => 'instituicao',
+            'telefone'         => 'instituicao',
+            'email'            => 'instituicao',
+            'logotipo'         => 'instituicao',
+            'nome_sistema'     => 'sistema',
+            'moeda'            => 'sistema',
+            'fuso_horario'     => 'sistema',
+            'formato_data'     => 'sistema',
+            'duracao_consulta' => 'sistema',
+        ];
+
+        $gravarStmt = $pdo->prepare("
+            INSERT INTO configuracoes (chave, valor, grupo, atualizado_por)
+            VALUES (?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                valor = VALUES(valor),
+                atualizado_por = VALUES(atualizado_por)
         ");
 
-        $idUtilizador = (int)$_SESSION['id_utilizador'];
+        $gravar = static function (string $chave, string $valor) use (
+            $gravarStmt,
+            $grupos,
+            $idUtilizador
+        ): void {
+            $gravarStmt->execute([$chave, $valor, $grupos[$chave] ?? 'geral', $idUtilizador]);
+        };
 
         foreach ($dados as $chave => $valor) {
-            $stmt->execute([
-                $valor,
-                $idUtilizador,
-                $chave
-            ]);
+            $gravar((string)$chave, (string)$valor);
         }
 
         if ($novoLogotipo !== null) {
-            $stmt->execute([
-                $novoLogotipo,
-                $idUtilizador,
-                'logotipo'
-            ]);
+            $gravar('logotipo', $novoLogotipo);
         }
 
         $pdo->commit();
 
-        // Remover logótipo antigo depois de guardar o novo.
-        if ($novoLogotipo !== null) {
-            $stmtAntigo = $pdo->prepare("
-                SELECT valor
-                FROM configuracoes
-                WHERE chave = 'logotipo'
-            ");
+        // Forçar nova leitura das configurações neste pedido.
+        config_cache(true);
 
-            // O caminho antigo já não está disponível nesta consulta.
-            // A remoção será tratada numa etapa posterior, se necessário.
+        // Apagar o logótipo antigo (só dentro da pasta de logótipos).
+        if (
+            $novoLogotipo !== null
+            && $logotipoAntigo !== ''
+            && $logotipoAntigo !== $novoLogotipo
+        ) {
+            $pastaLogotipos = realpath($uploadDir);
+            $caminhoAntigo = realpath(__DIR__ . '/../' . ltrim($logotipoAntigo, '/'));
+
+            if (
+                $pastaLogotipos !== false
+                && $caminhoAntigo !== false
+                && str_starts_with($caminhoAntigo, $pastaLogotipos . DIRECTORY_SEPARATOR)
+                && is_file($caminhoAntigo)
+            ) {
+                @unlink($caminhoAntigo);
+            }
         }
 
         $mensagem = 'Configurações actualizadas com sucesso.';
@@ -269,6 +303,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $tipoMensagem = 'error';
     }
+}
+
+// Post/Redirect/Get: evita repetir a operação ao recarregar a página.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $mensagem !== '' && $tipoMensagem === 'success') {
+    flash_set('sucesso', $mensagem);
+    redirect('admin/configuracoes.php');
+}
+
+$flash = flash_get();
+
+if ($flash !== null) {
+    $mensagem = $flash['mensagem'];
+    $tipoMensagem = $flash['tipo'] === 'sucesso' ? 'success' : 'error';
 }
 
 // ==========================================

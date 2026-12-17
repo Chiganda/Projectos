@@ -12,6 +12,7 @@ $menuActivo = 'medico/diagnosticos.php';
 $mensagemErro = '';
 $diagnosticos = [];
 $totalRegistos = 0;
+$totalPaginas = 1;
 
 $pesquisa = trim($_GET['pesquisa'] ?? '');
 $dataSelecionada = trim($_GET['data'] ?? '');
@@ -158,8 +159,6 @@ try {
 <?php require_once __DIR__ . '/../includes/header.php'; ?>
 
 <div class="pagina-diagnosticos">
-
-    <?php require_once __DIR__ . '/../includes/sidebar.php'; ?>
 
     <main class="conteudo-diagnosticos">
 

@@ -1,4 +1,3 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
@@ -141,20 +140,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             // VERIFICAR MÉDICOS ASSOCIADOS
+            // Conta todos os médicos (activos e desactivados): a chave
+            // estrangeira impede a exclusão em ambos os casos.
             $stmt = $pdo->prepare(
-                "SELECT COUNT(*)
+                "SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(deleted_at IS NULL), 0) AS activos
                  FROM medicos
                  WHERE id_especialidade = ?"
             );
 
             $stmt->execute([$id]);
 
-            $totalMedicos = (int)$stmt->fetchColumn();
+            $associados = $stmt->fetch(PDO::FETCH_ASSOC);
 
-            if ($totalMedicos > 0) {
+            if ((int)$associados['total'] > 0) {
 
                 throw new Exception(
-                    'Não é possível excluir esta especialidade porque existem médicos associados.'
+                    (int)$associados['activos'] > 0
+                        ? 'Não é possível excluir: existem ' . (int)$associados['activos']
+                            . ' médico(s) activo(s) com esta especialidade.'
+                        : 'Não é possível excluir: existem médicos desactivados com esta especialidade (registos históricos).'
                 );
             }
 
@@ -193,6 +199,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $tipoMensagem = 'error';
         }
     }
+}
+
+// Post/Redirect/Get: evita repetir a operação ao recarregar a página.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $mensagem !== '' && $tipoMensagem === 'success') {
+    flash_set('sucesso', $mensagem);
+    redirect('admin/especialidades.php');
+}
+
+$flash = flash_get();
+
+if ($flash !== null) {
+    $mensagem = $flash['mensagem'];
+    $tipoMensagem = $flash['tipo'] === 'sucesso' ? 'success' : 'error';
 }
 
 // ========================================
@@ -282,7 +301,7 @@ require_once __DIR__ . '/../includes/header.php';
 
     <?php if ($mensagem !== ''): ?>
 
-        <div class="alert <?= e($tipoMensagem) ?>">
+        <div class="alert <?= e(classe_alerta($tipoMensagem)) ?>">
             <?= e($mensagem) ?>
         </div>
 

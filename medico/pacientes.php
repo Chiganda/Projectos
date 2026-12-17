@@ -19,24 +19,8 @@ $mensagemErro = '';
 
 try {
 
-    // Identificar o médico autenticado
-    $stmtMedico = $pdo->prepare("
-        SELECT id_medico
-        FROM medicos
-        WHERE id_utilizador = ?
-        LIMIT 1
-    ");
-
-    $stmtMedico->execute([utilizador_actual_id()]);
-    $medico = $stmtMedico->fetch(PDO::FETCH_ASSOC);
-
-    if (!$medico) {
-        throw new RuntimeException(
-            'Não foi possível identificar o médico autenticado.'
-        );
-    }
-
-    $idMedico = (int) $medico['id_medico'];
+    // O id_medico vem sempre da sessão (e exige médico activo).
+    $idMedico = medico_actual_id();
 
     // Base da consulta
     $from = "
@@ -85,7 +69,7 @@ try {
             pa.sexo,
             pa.data_nascimento,
             COUNT(c.id_consulta) AS total_consultas,
-            MAX(c.data_consulta) AS ultima_consulta
+            MAX(CASE WHEN c.data_consulta <= CURDATE() THEN c.data_consulta END) AS ultima_consulta
 
         $from
 
@@ -160,6 +144,8 @@ function formatar_data_paciente($data): string
 
 require_once __DIR__ . '/../includes/header.php';
 ?>
+
+<main class="dashboard-content">
 
 <section class="page-heading">
     <div>
@@ -338,6 +324,8 @@ require_once __DIR__ . '/../includes/header.php';
     </section>
 
 <?php endif; ?>
+
+</main>
 
 <style>
 

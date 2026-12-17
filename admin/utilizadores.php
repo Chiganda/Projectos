@@ -1,4 +1,3 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
@@ -8,6 +7,80 @@ $pageTitle = 'Gestão de Utilizadores';
 
 $mensagem = '';
 $tipoMensagem = 'success';
+
+// Contas destes perfis têm registo clínico próprio: criam-se, desactivam-se
+// e reactivam-se nos módulos Médicos e Pacientes (evita contas órfãs).
+$perfisGeridosNoutroModulo = [PERFIL_MEDICO, PERFIL_PACIENTE];
+
+/**
+ * Perfil actual de um utilizador: ['id_perfil' => int, 'chave' => string].
+ */
+function perfil_do_utilizador(PDO $pdo, int $id): ?array
+{
+    $stmt = $pdo->prepare(
+        'SELECT u.id_perfil, p.nome
+         FROM utilizadores u
+         INNER JOIN perfis p ON p.id_perfil = u.id_perfil
+         WHERE u.id_utilizador = ?'
+    );
+    $stmt->execute([$id]);
+    $linha = $stmt->fetch(PDO::FETCH_ASSOC);
+
+    return $linha
+        ? ['id_perfil' => (int) $linha['id_perfil'], 'chave' => perfil_chave($linha['nome'])]
+        : null;
+}
+
+/**
+ * Número de administradores activos, excluindo opcionalmente um utilizador.
+ */
+function contar_admins_activos(PDO $pdo, int $excluirId = 0): int
+{
+    $stmt = $pdo->prepare(
+        'SELECT p.nome
+         FROM utilizadores u
+         INNER JOIN perfis p ON p.id_perfil = u.id_perfil
+         WHERE u.deleted_at IS NULL
+           AND u.id_utilizador <> ?'
+    );
+    $stmt->execute([$excluirId]);
+
+    $total = 0;
+
+    foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $nome) {
+        if (perfil_chave((string) $nome) === PERFIL_ADMIN) {
+            $total++;
+        }
+    }
+
+    return $total;
+}
+
+/**
+ * Mantém o registo profissional (técnico de laboratório ou farmacêutico)
+ * sincronizado com a conta. Para os outros perfis não faz nada.
+ * Deve ser chamada dentro de uma transacção.
+ */
+function sincronizar_registo_profissional(PDO $pdo, int $idUtilizador, string $perfil, bool $activo): void
+{
+    $tabela = match ($perfil) {
+        PERFIL_TECNICO_LABORATORIO => 'tecnicos_laboratorio',
+        PERFIL_FARMACEUTICO        => 'farmaceuticos',
+        default                    => null,
+    };
+
+    if ($tabela === null) {
+        return;
+    }
+
+    $sql = $activo
+        ? "INSERT INTO $tabela (id_utilizador, deleted_at)
+           VALUES (?, NULL)
+           ON DUPLICATE KEY UPDATE deleted_at = NULL"
+        : "UPDATE $tabela SET deleted_at = NOW() WHERE id_utilizador = ?";
+
+    $pdo->prepare($sql)->execute([$idUtilizador]);
+}
 
 // ========================================
 // PROCESSAR FORMULÁRIOS
@@ -69,6 +142,57 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     throw new Exception('O perfil seleccionado não existe.');
                 }
 
+                $stmtNome = $pdo->prepare('SELECT nome FROM perfis WHERE id_perfil = ?');
+                $stmtNome->execute([$idPerfil]);
+                $chaveNovoPerfil = perfil_chave((string) $stmtNome->fetchColumn());
+
+                $idSessao = (int) ($_SESSION['id_utilizador'] ?? 0);
+                $perfilAnterior = null;
+
+                if ($id === 0) {
+
+                    if (in_array($chaveNovoPerfil, $perfisGeridosNoutroModulo, true)) {
+                        throw new Exception(
+                            'As contas de Médico e Paciente são criadas nos módulos Médicos e Pacientes, que criam também o registo clínico.'
+                        );
+                    }
+
+                } else {
+
+                    $actual = perfil_do_utilizador($pdo, $id);
+
+                    if ($actual === null) {
+                        throw new Exception('Utilizador não encontrado.');
+                    }
+
+                    $perfilAnterior = $actual['chave'];
+
+                    if ($actual['id_perfil'] !== $idPerfil) {
+
+                        if ($id === $idSessao) {
+                            throw new Exception('Não podes alterar o teu próprio perfil.');
+                        }
+
+                        if (
+                            in_array($chaveNovoPerfil, $perfisGeridosNoutroModulo, true)
+                            || in_array($actual['chave'], $perfisGeridosNoutroModulo, true)
+                        ) {
+                            throw new Exception(
+                                'O perfil de Médico ou Paciente não pode ser atribuído nem retirado aqui. Usa os módulos Médicos e Pacientes.'
+                            );
+                        }
+
+                        if (
+                            $actual['chave'] === PERFIL_ADMIN
+                            && contar_admins_activos($pdo, $id) === 0
+                        ) {
+                            throw new Exception('Tem de existir pelo menos um administrador activo.');
+                        }
+                    }
+                }
+
+                $pdo->beginTransaction();
+
                 if ($id > 0) {
 
                     // EDITAR UTILIZADOR
@@ -114,6 +238,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         ]);
                     }
 
+                    // Desactiva o registo do perfil antigo e activa o do novo.
+                    if ($perfilAnterior !== $chaveNovoPerfil) {
+                        sincronizar_registo_profissional($pdo, $id, $perfilAnterior, false);
+                    }
+                    sincronizar_registo_profissional($pdo, $id, $chaveNovoPerfil, true);
+
                     $mensagem = 'Utilizador actualizado com sucesso.';
 
                 } else {
@@ -136,10 +266,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $idPerfil
                     ]);
 
+                    $novoIdUtilizador = (int) $pdo->lastInsertId();
+
+                    sincronizar_registo_profissional($pdo, $novoIdUtilizador, $chaveNovoPerfil, true);
+
                     $mensagem = 'Utilizador registado com sucesso.';
                 }
 
+                $pdo->commit();
+
             } catch (PDOException $e) {
+
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
 
                 error_log('Erro ao guardar utilizador: ' . $e->getMessage());
 
@@ -147,6 +287,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $tipoMensagem = 'error';
 
             } catch (Exception $e) {
+
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
 
                 $mensagem = $e->getMessage();
                 $tipoMensagem = 'error';
@@ -158,24 +302,59 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($acao === 'desactivar') {
 
         $id = (int) ($_POST['id_utilizador'] ?? 0);
+        $alvo = perfil_do_utilizador($pdo, $id);
 
-        if ($id === (int) $_SESSION['id_utilizador']) {
+        if ($id === (int) ($_SESSION['id_utilizador'] ?? 0)) {
 
             $mensagem = 'Não podes desactivar a tua própria conta.';
             $tipoMensagem = 'error';
 
+        } elseif ($alvo === null) {
+
+            $mensagem = 'Utilizador não encontrado.';
+            $tipoMensagem = 'error';
+
+        } elseif (in_array($alvo['chave'], $perfisGeridosNoutroModulo, true)) {
+
+            $mensagem = 'As contas de Médico e Paciente desactivam-se nos módulos Médicos e Pacientes.';
+            $tipoMensagem = 'error';
+
+        } elseif (
+            $alvo['chave'] === PERFIL_ADMIN
+            && contar_admins_activos($pdo, $id) === 0
+        ) {
+
+            $mensagem = 'Não podes desactivar o último administrador activo.';
+            $tipoMensagem = 'error';
+
         } else {
 
-            $stmt = $pdo->prepare(
-                "UPDATE utilizadores
-                 SET deleted_at = NOW()
-                 WHERE id_utilizador = ?
-                 AND deleted_at IS NULL"
-            );
+            try {
+                $pdo->beginTransaction();
 
-            $stmt->execute([$id]);
+                $stmt = $pdo->prepare(
+                    "UPDATE utilizadores
+                     SET deleted_at = NOW()
+                     WHERE id_utilizador = ?
+                     AND deleted_at IS NULL"
+                );
 
-            $mensagem = 'Conta desactivada com sucesso.';
+                $stmt->execute([$id]);
+
+                sincronizar_registo_profissional($pdo, $id, $alvo['chave'], false);
+
+                $pdo->commit();
+                $mensagem = 'Conta desactivada com sucesso.';
+
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+
+                error_log('Erro ao desactivar utilizador: ' . $e->getMessage());
+                $mensagem = 'Não foi possível desactivar a conta.';
+                $tipoMensagem = 'error';
+            }
         }
     }
 
@@ -183,17 +362,60 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($acao === 'activar') {
 
         $id = (int) ($_POST['id_utilizador'] ?? 0);
+        $alvo = perfil_do_utilizador($pdo, $id);
 
-        $stmt = $pdo->prepare(
-            "UPDATE utilizadores
-             SET deleted_at = NULL
-             WHERE id_utilizador = ?"
-        );
+        if ($alvo === null) {
 
-        $stmt->execute([$id]);
+            $mensagem = 'Utilizador não encontrado.';
+            $tipoMensagem = 'error';
 
-        $mensagem = 'Conta activada com sucesso.';
+        } elseif (in_array($alvo['chave'], $perfisGeridosNoutroModulo, true)) {
+
+            $mensagem = 'As contas de Médico e Paciente reactivam-se nos módulos Médicos e Pacientes.';
+            $tipoMensagem = 'error';
+
+        } else {
+
+            try {
+                $pdo->beginTransaction();
+
+                $stmt = $pdo->prepare(
+                    "UPDATE utilizadores
+                     SET deleted_at = NULL
+                     WHERE id_utilizador = ?"
+                );
+
+                $stmt->execute([$id]);
+
+                sincronizar_registo_profissional($pdo, $id, $alvo['chave'], true);
+
+                $pdo->commit();
+                $mensagem = 'Conta activada com sucesso.';
+
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+
+                error_log('Erro ao reactivar utilizador: ' . $e->getMessage());
+                $mensagem = 'Não foi possível reactivar a conta.';
+                $tipoMensagem = 'error';
+            }
+        }
     }
+}
+
+// Post/Redirect/Get: evita repetir a operação ao recarregar a página.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $mensagem !== '' && $tipoMensagem === 'success') {
+    flash_set('sucesso', $mensagem);
+    redirect('admin/utilizadores.php');
+}
+
+$flash = flash_get();
+
+if ($flash !== null) {
+    $mensagem = $flash['mensagem'];
+    $tipoMensagem = $flash['tipo'] === 'sucesso' ? 'success' : 'error';
 }
 
 // ========================================
@@ -263,7 +485,7 @@ require_once __DIR__ . '/../includes/header.php';
     <p>Regista, consulta e administra as contas de acesso ao SisClinic VMC.</p>
 
     <?php if ($mensagem !== ''): ?>
-        <div class="alert <?= e($tipoMensagem) ?>">
+        <div class="alert <?= e(classe_alerta($tipoMensagem)) ?>">
             <?= e($mensagem) ?>
         </div>
     <?php endif; ?>

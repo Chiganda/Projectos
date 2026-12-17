@@ -1,4 +1,3 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
@@ -8,6 +7,12 @@ $pageTitle = 'Gestão de Médicos';
 
 $mensagem = '';
 $tipoMensagem = 'success';
+
+// Mensagem guardada antes do redirect (evita reenvio do formulário com F5).
+if ($flash = flash_get()) {
+    $mensagem = $flash['mensagem'];
+    $tipoMensagem = $flash['tipo'] === 'sucesso' ? 'success' : 'error';
+}
 
 // ========================================
 // PROCESSAR FORMULÁRIOS
@@ -45,9 +50,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $tipoMensagem = 'error';
 
         } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
-
-            $mensagem = 'Introduz um endereço de email válido.';
-            $tipoMensagem = 'error';
+    $mensagem = 'Introduz um endereço de email válido.';
+    $tipoMensagem = 'error';
+} elseif (!validar_telefone($telefone)) {
+    $mensagem = 'Introduz um telefone válido (ex.: 84 123 4567 ou +258 84 123 4567).';
+    $tipoMensagem = 'error';
+} elseif (!preg_match('/^[A-Za-z0-9._-]{3,50}$/', $username)) {
+    $mensagem = 'O username deve ter entre 3 e 50 caracteres (letras, números, ponto, hífen ou _).';
+    $tipoMensagem = 'error';
 
         } elseif ($idMedico === 0 && strlen($senha) < 8) {
 
@@ -80,16 +90,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 // LOCALIZAR PERFIL MÉDICO
-                $stmt = $pdo->prepare(
-                    "SELECT id_perfil
-                     FROM perfis
-                     WHERE LOWER(nome) IN ('medico', 'médico')
-                     LIMIT 1"
-                );
+                $idPerfilMedico = false;
 
-                $stmt->execute();
-
-                $idPerfilMedico = $stmt->fetchColumn();
+foreach ($pdo->query('SELECT id_perfil, nome FROM perfis') as $perfilLinha) {
+    if (perfil_chave($perfilLinha['nome']) === PERFIL_MEDICO) {
+        $idPerfilMedico = (int) $perfilLinha['id_perfil'];
+        break;
+    }
+}
 
                 if (!$idPerfilMedico) {
                     throw new Exception('O perfil Médico não existe.');
@@ -211,15 +219,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $pdo->commit();
 
-            } catch (PDOException $e) {
-
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
-
-                error_log('Erro ao guardar médico: ' . $e->getMessage());
-
-                $mensagem = 'Não foi possível guardar. Verifica se o email, username ou número de ordem já estão registados.';
+flash_set('sucesso', $mensagem);
+redirect('admin/medicos.php');
+} catch (PDOException $e) {
+    if ($pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
+    error_log('Erro ao guardar médico: ' . $e->getMessage());
+    $mensagem = ((int) ($e->errorInfo[1] ?? 0)) === 1062
+        ? 'O email, o username ou o número de ordem já estão registados noutro utilizador.'
+        : 'Não foi possível guardar o médico. Tenta novamente.';
                 $tipoMensagem = 'error';
 
             } catch (Exception $e) {
@@ -255,8 +264,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $idUtilizador = $stmt->fetchColumn();
 
             if (!$idUtilizador) {
-                throw new Exception('Médico não encontrado ou já desactivado.');
-            }
+    throw new Exception('Médico não encontrado ou já desactivado.');
+}
+
+// Não desactivar médicos com consultas por realizar.
+$stmt = $pdo->prepare(
+    "SELECT COUNT(*)
+     FROM consultas
+     WHERE id_medico = ?
+       AND estado IN ('Marcada', 'Remarcada')
+       AND data_consulta >= ?"
+);
+$stmt->execute([$id, date('Y-m-d')]);
+$consultasPendentes = (int) $stmt->fetchColumn();
+
+if ($consultasPendentes > 0) {
+    throw new Exception(
+        'Não é possível desactivar este médico: tem '
+        . $consultasPendentes
+        . ' consulta(s) por realizar. Cancela ou remarca-as primeiro.'
+    );
+}
 
             $stmt = $pdo->prepare(
                 "UPDATE medicos
@@ -276,7 +304,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $pdo->commit();
 
-            $mensagem = 'Médico desactivado com sucesso.';
+flash_set('sucesso', 'Médico desactivado com sucesso.');
+redirect('admin/medicos.php');
 
         } catch (Exception $e) {
 
@@ -284,7 +313,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $pdo->rollBack();
             }
 
-            $mensagem = 'Não foi possível desactivar o médico.';
+            $mensagem = $e instanceof PDOException ? 'Não foi possível desactivar o médico.' : $e->getMessage();
             $tipoMensagem = 'error';
 
             error_log('Erro ao desactivar médico: ' . $e->getMessage());
@@ -333,7 +362,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $pdo->commit();
 
-            $mensagem = 'Médico reactivado com sucesso.';
+flash_set('sucesso', 'Médico reactivado com sucesso.');
+redirect('admin/medicos.php');
 
         } catch (Exception $e) {
 
@@ -341,7 +371,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $pdo->rollBack();
             }
 
-            $mensagem = 'Não foi possível reactivar o médico.';
+            $mensagem = $e instanceof PDOException ? 'Não foi possível reactivar o médico.' : $e->getMessage();
             $tipoMensagem = 'error';
 
             error_log('Erro ao reactivar médico: ' . $e->getMessage());

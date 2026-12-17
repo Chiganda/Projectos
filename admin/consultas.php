@@ -1,16 +1,13 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
-require_login();
-
 // Apenas administrador e recepcionista podem gerir consultas.
-$perfil = strtolower(trim((string)($_SESSION['perfil'] ?? '')));
+require_role([PERFIL_ADMIN, PERFIL_RECEPCIONISTA]);
 
-if (!in_array($perfil, ['administrador', 'admin', 'recepcionista'], true)) {
-    http_response_code(403);
-    exit('Acesso negado. Não tens permissão para gerir consultas.');
-}
+$ehAdmin = perfil_actual() === PERFIL_ADMIN;
+
+// Duração padrão vinda das configurações (entre 10 e 240 minutos).
+$duracaoPadrao = max(10, min(240, (int) config('duracao_consulta', '30')));
 
 $mensagem = '';
 $erro = '';
@@ -36,7 +33,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $idMedico = (int)($_POST['id_medico'] ?? 0);
             $dataConsulta = trim($_POST['data_consulta'] ?? '');
             $hora = trim($_POST['hora'] ?? '');
-            $duracao = (int)($_POST['duracao_minutos'] ?? 30);
+            $duracao = (int)($_POST['duracao_minutos'] ?? $duracaoPadrao);
             $motivo = trim($_POST['motivo'] ?? '');
 
             if (
@@ -53,15 +50,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new Exception('A duração deve estar entre 10 e 240 minutos.');
             }
 
-            $data = DateTime::createFromFormat('!Y-m-d', $dataConsulta);
-
-            if (!$data || $data->format('Y-m-d') !== $dataConsulta) {
-                throw new Exception('A data da consulta é inválida.');
-            }
+            if (!validar_data($dataConsulta)) {
+    throw new Exception('A data da consulta é inválida.');
+}
 
             if (!preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d$/', $hora)) {
-                throw new Exception('A hora da consulta é inválida.');
-            }
+    throw new Exception('A hora da consulta é inválida.');
+}
+
+// Não permitir marcar ou remarcar para uma data/hora que já passou.
+$hojeData = date('Y-m-d');
+
+if (
+    $dataConsulta < $hojeData
+    || ($dataConsulta === $hojeData && $hora <= date('H:i'))
+) {
+    throw new Exception('Não é possível agendar uma consulta para uma data ou hora que já passou.');
+}
 
             // Confirmar se o paciente está activo.
             $stmt = $pdo->prepare(
@@ -119,6 +124,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $motivo
                 ]);
 
+                (new NotificacaoService($pdo))->consultaMarcada((int) $pdo->lastInsertId());
+
                 $mensagem = 'Consulta agendada com sucesso.';
 
             } else {
@@ -152,27 +159,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                      WHERE id_consulta = ?"
                 );
 
-                definir_utilizador_auditoria();
+                $stmt->execute([
+    $idPaciente,
+    $idMedico,
+    $dataConsulta,
+    $hora,
+    $duracao,
+    $motivo,
+    $idConsulta
+]);
 
-    try {
-    $stmt->execute([
-        $idPaciente,
-        $idMedico,
-        $dataConsulta,
-        $hora,
-        $duracao,
-        $motivo,
-        $idConsulta
-    ]);
-    } finally {
-    limpar_utilizador_auditoria();
-}
+                (new NotificacaoService($pdo))->consultaRemarcada($idConsulta);
 
                 $mensagem = 'Consulta remarcada com sucesso.';
             }
 
-            header('Location: consultas.php?sucesso=' . urlencode($mensagem));
-            exit;
+            flash_set('sucesso', $mensagem);
+redirect('admin/consultas.php');
         }
 
         // CANCELAR OU CONCLUIR CONSULTA.
@@ -180,40 +183,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $idConsulta = (int)($_POST['id_consulta'] ?? 0);
 
             if ($idConsulta <= 0) {
-                throw new Exception('Consulta inválida.');
-            }
+    throw new Exception('Consulta inválida.');
+}
+
+// A conclusão é um acto clínico: não fica disponível à recepção.
+if ($acao === 'concluir' && !$ehAdmin) {
+    throw new Exception('Apenas o administrador ou o médico responsável pode concluir uma consulta.');
+}
 
             $novoEstado = $acao === 'cancelar'
                 ? 'Cancelada'
                 : 'Concluída';
 
-            $stmt = $pdo->prepare(
-                "UPDATE consultas
-                 SET estado = ?
-                 WHERE id_consulta = ?
-                   AND estado IN ('Marcada', 'Remarcada')"
-            );
+            $sqlEstado = "UPDATE consultas
+              SET estado = ?
+              WHERE id_consulta = ?
+                AND estado IN ('Marcada', 'Remarcada')";
+$paramsEstado = [$novoEstado, $idConsulta];
 
-            definir_utilizador_auditoria();
+// Só se conclui uma consulta que já ocorreu.
+if ($acao === 'concluir') {
+    $sqlEstado .= ' AND data_consulta <= ?';
+    $paramsEstado[] = date('Y-m-d');
+}
 
-        try {
-                $stmt->execute([$novoEstado, $idConsulta]);
-            } finally {
-                limpar_utilizador_auditoria();
-            }
+$stmt = $pdo->prepare($sqlEstado);
+$stmt->execute($paramsEstado);
 
-            if ($stmt->rowCount() === 0) {
-                throw new Exception(
-                    'Consulta não encontrada ou já não permite esta operação.'
-                );
-            }
+if ($stmt->rowCount() === 0) {
+    throw new Exception(
+        $acao === 'concluir'
+            ? 'Consulta não encontrada, já encerrada ou ainda não realizada.'
+            : 'Consulta não encontrada ou já não permite esta operação.'
+    );
+}
 
             $mensagem = $acao === 'cancelar'
                 ? 'Consulta cancelada com sucesso.'
                 : 'Consulta marcada como concluída com sucesso.';
 
-            header('Location: consultas.php?sucesso=' . urlencode($mensagem));
-            exit;
+            if ($acao === 'cancelar') {
+                (new NotificacaoService($pdo))->consultaCancelada($idConsulta);
+            }
+
+            flash_set('sucesso', $mensagem);
+redirect('admin/consultas.php');
         }
 
     } catch (Throwable $e) {
@@ -222,7 +236,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // Preservar os dados preenchidos em caso de erro.
         $formulario = $_POST;
 
-        $mensagemErro = $e->getMessage();
+        if ($e instanceof PDOException) {
+    $sqlState = (string) ($e->errorInfo[0] ?? '');
+    // 45000 = regra de negócio lançada por trigger (mensagem escrita por nós).
+    $mensagemErro = $sqlState === '45000'
+        ? (string) ($e->errorInfo[2] ?? '')
+        : '';
+} else {
+    $mensagemErro = $e->getMessage();
+}
 
         if (str_contains($mensagemErro, 'fora da disponibilidade')) {
             $erro = 'O médico não está disponível no horário seleccionado.';
@@ -233,9 +255,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif (str_contains($mensagemErro, 'O paciente já tem uma consulta marcada')) {
             $erro = 'Este paciente já possui outra consulta nesse horário.';
 
-        } else {
-            $erro = $mensagemErro;
-        }
+        } elseif ($mensagemErro !== '') {
+    $erro = $mensagemErro;
+} else {
+    $erro = 'Não foi possível concluir a operação. Tente novamente.';
+}
     }
 }
 
@@ -245,8 +269,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 |--------------------------------------------------------------------------
 */
 
-if (isset($_GET['sucesso'])) {
-    $mensagem = trim($_GET['sucesso']);
+if ($flash = flash_get()) {
+    if ($flash['tipo'] === 'sucesso') {
+        $mensagem = $flash['mensagem'];
+    } else {
+        $erro = $flash['mensagem'];
+    }
 }
 
 /*
@@ -280,12 +308,12 @@ $stmt = $pdo->query(
     "SELECT
         m.id_medico,
         u.nome,
-        e.nome AS especialidade
+        COALESCE(e.nome, 'Sem especialidade') AS especialidade
      FROM medicos m
      INNER JOIN utilizadores u
         ON u.id_utilizador = m.id_utilizador
-     INNER JOIN especialidades e
-        ON e.id_especialidade = m.id_especialidade
+     LEFT JOIN especialidades e
+    ON e.id_especialidade = m.id_especialidade
      WHERE m.deleted_at IS NULL
        AND u.deleted_at IS NULL
      ORDER BY u.nome ASC"
@@ -338,15 +366,14 @@ if (!in_array($filtroEstado, $estadosValidos, true)) {
 }
 
 // Validar datas dos filtros.
-foreach (['dataInicio', 'dataFim'] as $campo) {
-    if ($$campo !== '') {
-        $dataValidada = DateTime::createFromFormat('!Y-m-d', $$campo);
+if (!validar_data($dataInicio)) {
+    $erro = 'Uma das datas utilizadas nos filtros é inválida.';
+    $dataInicio = '';
+}
 
-        if (!$dataValidada || $dataValidada->format('Y-m-d') !== $$campo) {
-            $erro = 'Uma das datas utilizadas nos filtros é inválida.';
-            $$campo = '';
-        }
-    }
+if (!validar_data($dataFim)) {
+    $erro = 'Uma das datas utilizadas nos filtros é inválida.';
+    $dataFim = '';
 }
 
 if ($dataInicio !== '' && $dataFim !== '' && $dataInicio > $dataFim) {
@@ -373,7 +400,7 @@ $sql = "SELECT
             c.id_medico,
             up.nome AS paciente,
             um.nome AS medico,
-            e.nome AS especialidade
+            COALESCE(e.nome, 'Sem especialidade') AS especialidade
         FROM consultas c
         INNER JOIN pacientes p
             ON p.id_paciente = c.id_paciente
@@ -383,8 +410,8 @@ $sql = "SELECT
             ON m.id_medico = c.id_medico
         INNER JOIN utilizadores um
             ON um.id_utilizador = m.id_utilizador
-        INNER JOIN especialidades e
-            ON e.id_especialidade = m.id_especialidade
+        LEFT JOIN especialidades e
+    ON e.id_especialidade = m.id_especialidade
         WHERE 1 = 1";
 
 $parametros = [];
@@ -438,7 +465,7 @@ if ($dataFim !== '') {
     $parametros['data_fim'] = $dataFim;
 }
 
-$sql .= " ORDER BY c.data_consulta DESC, c.hora DESC";
+$sql .= " ORDER BY c.data_consulta DESC, c.hora DESC LIMIT 500";
 
 $stmt = $pdo->prepare($sql);
 $stmt->execute($parametros);
@@ -488,7 +515,7 @@ $valorHora = $formulario['hora']
 
 $valorDuracao = $formulario['duracao_minutos']
     ?? $consultaEditar['duracao_minutos']
-    ?? 30;
+    ?? $duracaoPadrao;
 
 $valorMotivo = $formulario['motivo']
     ?? $consultaEditar['motivo']
@@ -889,7 +916,8 @@ $valorMotivo = $formulario['motivo']
 
                                         </form>
 
-                                        <form
+                                        <?php if ($ehAdmin): ?>
+<form
                                             method="POST"
                                             action="consultas.php"
                                             onsubmit="return confirm('Confirmas que esta consulta foi concluída?');"
@@ -910,6 +938,7 @@ $valorMotivo = $formulario['motivo']
                                             </button>
 
                                         </form>
+<?php endif; ?>
 
                                     <?php else: ?>
 
@@ -926,13 +955,13 @@ $valorMotivo = $formulario['motivo']
                     <?php endif; ?>
 
                 </tbody>
-
             </table>
-
         </div>
 
+        <?php if ($totalConsultas >= 500): ?>
+            <p><small>São apresentadas as 500 consultas mais recentes. Utilize os filtros para refinar.</small></p>
+        <?php endif; ?>
     </section>
-
 </main>
 
 <?php require_once __DIR__ . '/../includes/footer.php'; ?>

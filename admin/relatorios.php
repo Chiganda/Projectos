@@ -1,4 +1,3 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
@@ -19,24 +18,8 @@ if (!$ano || $ano < 2000 || $ano > 2100) {
     $ano = $anoAtual;
 }
 
-// Validar datas.
-function validarDataRelatorio($data)
-{
-    if ($data === '') {
-        return true;
-    }
-
-    $partes = explode('-', $data);
-
-    return count($partes) === 3
-        && checkdate(
-            (int) $partes[1],
-            (int) $partes[2],
-            (int) $partes[0]
-        );
-}
-
-if (!validarDataRelatorio($dataInicio) || !validarDataRelatorio($dataFim)) {
+// Validar datas (validar_data() está em includes/functions.php).
+if (!validar_data($dataInicio) || !validar_data($dataFim)) {
     $mensagem = 'Introduza datas válidas.';
     $dataInicio = '';
     $dataFim = '';
@@ -232,6 +215,12 @@ require_once __DIR__ . '/../includes/header.php';
             <?= e($mensagem) ?>
         </div>
     <?php endif; ?>
+
+    <div class="form-actions">
+        <a class="btn-primary" href="<?= e(url('reports/relatorio-financeiro.php')) ?>">Relatório financeiro (PDF/Excel)</a>
+        <a class="btn-secondary" href="<?= e(url('reports/receitas-mensais.php')) ?>">Receitas mensais</a>
+        <a class="btn-secondary" href="<?= e(url('reports/relatorio-clinico.php')) ?>">Relatório clínico</a>
+    </div>
 
     <!-- FILTRO POR PERÍODO -->
     <section class="recent-section">

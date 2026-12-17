@@ -1,15 +1,7 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
-require_login();
-
-$perfil = strtolower(trim((string)($_SESSION['perfil'] ?? '')));
-
-if (!in_array($perfil, ['administrador', 'admin'], true)) {
-    http_response_code(403);
-    exit('Acesso não autorizado.');
-}
+require_admin();
 
 $pageTitle = 'Disponibilidade dos Médicos';
 
@@ -67,6 +59,25 @@ try {
                 throw new RuntimeException('Médico não encontrado ou inactivo.');
             }
 
+            // Impedir horários sobrepostos para o mesmo médico e dia.
+            $stmt = $pdo->prepare("
+                SELECT 1
+                FROM disponibilidade_medicos
+                WHERE id_medico = ?
+                  AND dia_semana = ?
+                  AND hora_inicio < ?
+                  AND hora_fim > ?
+                  AND id_disponibilidade <> ?
+                LIMIT 1
+            ");
+            $stmt->execute([$idMedico, $dia, $fim, $inicio, (int) $id]);
+
+            if ($stmt->fetchColumn()) {
+                throw new RuntimeException(
+                    'Este horário sobrepõe-se a outro já registado para o médico nesse dia.'
+                );
+            }
+
             if ($id) {
                 $stmt = $pdo->prepare("
                     UPDATE disponibilidade_medicos
@@ -105,6 +116,51 @@ try {
                 throw new RuntimeException('Registo inválido.');
             }
 
+            // Validar dependências: não eliminar horários com consultas futuras.
+            $stmt = $pdo->prepare("
+                SELECT id_medico, dia_semana, hora_inicio, hora_fim
+                FROM disponibilidade_medicos
+                WHERE id_disponibilidade = ?
+            ");
+            $stmt->execute([$id]);
+            $horario = $stmt->fetch();
+
+            if (!$horario) {
+                throw new RuntimeException('Horário não encontrado.');
+            }
+
+            // DAYOFWEEK(): 1 = domingo ... 7 = sábado.
+            $diasMysql = [
+                'Domingo' => 1, 'Segunda' => 2, 'Terça' => 3, 'Quarta' => 4,
+                'Quinta' => 5, 'Sexta' => 6, 'Sábado' => 7
+            ];
+
+            $stmt = $pdo->prepare("
+                SELECT COUNT(*)
+                FROM consultas
+                WHERE id_medico = ?
+                  AND estado IN ('Marcada', 'Remarcada')
+                  AND data_consulta >= CURDATE()
+                  AND DAYOFWEEK(data_consulta) = ?
+                  AND hora >= ?
+                  AND hora < ?
+            ");
+            $stmt->execute([
+                $horario['id_medico'],
+                $diasMysql[$horario['dia_semana']] ?? 0,
+                $horario['hora_inicio'],
+                $horario['hora_fim']
+            ]);
+
+            $futuras = (int) $stmt->fetchColumn();
+
+            if ($futuras > 0) {
+                throw new RuntimeException(
+                    'Não é possível eliminar: existem ' . $futuras
+                    . ' consulta(s) futura(s) marcada(s) neste horário. Remarque ou cancele-as primeiro.'
+                );
+            }
+
             $stmt = $pdo->prepare("
                 DELETE FROM disponibilidade_medicos
                 WHERE id_disponibilidade = ?
@@ -114,12 +170,14 @@ try {
             $mensagem = 'Disponibilidade eliminada com sucesso.';
         }
 
-        header('Location: disponibilidade.php?msg=' . urlencode($mensagem));
-        exit;
+        flash_set('sucesso', $mensagem);
+        redirect('admin/disponibilidade.php');
     }
 
-    if (isset($_GET['msg'])) {
-        $mensagem = trim($_GET['msg']);
+    $flash = flash_get();
+
+    if ($flash !== null) {
+        $mensagem = $flash['mensagem'];
     }
 
     // Médicos activos

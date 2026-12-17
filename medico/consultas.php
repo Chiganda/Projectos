@@ -2,430 +2,271 @@
 require_once __DIR__ . '/../includes/bootstrap.php';
 require_once __DIR__ . '/../includes/medico.php';
 
+// Apenas médicos autenticados (e associados a um registo em `medicos`).
 require_medico();
 
 $pageTitle = 'Minhas Consultas';
 
-$mensagemErro = '';
-$consultas = [];
+// O id_medico vem sempre da sessão (nunca de GET/POST).
+$idMedico = medico_actual_id();
 
-$nomePaciente = trim($_GET['paciente'] ?? '');
-$dataConsulta = trim($_GET['data'] ?? '');
-$estadoConsulta = trim($_GET['estado'] ?? '');
+$erro = '';
+$estadosValidos = ['Marcada', 'Remarcada', 'Concluída', 'Cancelada'];
 
-try {
+/*
+|--------------------------------------------------------------------------
+| ACÇÃO: CONCLUIR CONSULTA (só as do próprio médico)
+|--------------------------------------------------------------------------
+*/
 
-    // Identificar o médico autenticado
-    $stmtMedico = $pdo->prepare("
-        SELECT id_medico
-        FROM medicos
-        WHERE id_utilizador = :id_utilizador
-          AND deleted_at IS NULL
-        LIMIT 1
-    ");
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    try {
+        csrf_validate();
 
-    $stmtMedico->execute([
-        ':id_utilizador' => utilizador_actual_id()
-    ]);
+        $acao = $_POST['acao'] ?? '';
 
-    $medico = $stmtMedico->fetch();
+        if ($acao === 'concluir') {
+            $idConsulta = (int) ($_POST['id_consulta'] ?? 0);
 
-    if (!$medico) {
-        throw new RuntimeException(
-            'Não foi possível identificar o médico autenticado.'
-        );
-    }
+            if ($idConsulta <= 0) {
+                throw new Exception('Consulta inválida.');
+            }
 
-    $idMedico = (int) $medico['id_medico'];
+            $stmt = $pdo->prepare(
+                "UPDATE consultas
+                 SET estado = 'Concluída'
+                 WHERE id_consulta = ?
+                   AND id_medico = ?
+                   AND estado IN ('Marcada', 'Remarcada')
+                   AND data_consulta <= CURDATE()
+                   AND EXISTS (
+                       SELECT 1
+                       FROM historico_clinico h
+                       WHERE h.id_consulta = consultas.id_consulta
+                   )"
+            );
+            $stmt->execute([$idConsulta, $idMedico]);
 
-    // Consultas do médico
-    $sql = "
-        SELECT
-            c.id_consulta,
-            c.data_consulta,
-            c.hora,
-            c.duracao_minutos,
-            c.estado,
-            c.motivo,
-            u.nome AS nome_paciente,
-            u.telefone AS telefone_paciente
-        FROM consultas c
-        INNER JOIN pacientes p
-            ON p.id_paciente = c.id_paciente
-        INNER JOIN utilizadores u
-            ON u.id_utilizador = p.id_utilizador
-        WHERE c.id_medico = :id_medico
-          AND p.deleted_at IS NULL
-          AND u.deleted_at IS NULL
-    ";
+            if ($stmt->rowCount() === 0) {
+                throw new Exception('Não foi possível concluir: a consulta tem de já se ter realizado, estar activa e ter registo clínico (abre a consulta para o preencher).');
+            }
 
-    $parametros = [
-        ':id_medico' => $idMedico
-    ];
-
-    // Filtro pelo nome do paciente
-    if ($nomePaciente !== '') {
-        $sql .= " AND u.nome LIKE :nome_paciente";
-        $parametros[':nome_paciente'] = '%' . $nomePaciente . '%';
-    }
-
-    // Filtro pela data
-    if ($dataConsulta !== '') {
-
-        $dataValida = DateTime::createFromFormat(
-            '!Y-m-d',
-            $dataConsulta
-        );
-
-        if (
-            $dataValida &&
-            $dataValida->format('Y-m-d') === $dataConsulta
-        ) {
-            $sql .= " AND c.data_consulta = :data_consulta";
-            $parametros[':data_consulta'] = $dataConsulta;
-        } else {
-            $dataConsulta = '';
+            flash_set('sucesso', 'Consulta marcada como concluída com sucesso.');
+            redirect('medico/consultas.php');
         }
-    }
-
-    // Filtro pelo estado
-    $estadosPermitidos = [
-        'Marcada',
-        'Remarcada',
-        'Cancelada',
-        'Concluída'
-    ];
-
-    if (in_array($estadoConsulta, $estadosPermitidos, true)) {
-        $sql .= " AND c.estado = :estado";
-        $parametros[':estado'] = $estadoConsulta;
-    } else {
-        $estadoConsulta = '';
-    }
-
-    $sql .= "
-        ORDER BY
-            c.data_consulta DESC,
-            c.hora DESC
-    ";
-
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute($parametros);
-
-    $consultas = $stmt->fetchAll();
-
-} catch (RuntimeException $e) {
-
-    $mensagemErro = $e->getMessage();
-
-} catch (PDOException $e) {
-
-    error_log(
-        'Erro ao carregar consultas do médico: ' .
-        $e->getMessage()
-    );
-
-    $mensagemErro = 'Ocorreu um erro ao carregar as consultas.';
-}
-
-// Estatísticas
-$totalConsultas = count($consultas);
-$totalMarcadas = 0;
-$totalConcluidas = 0;
-$totalCanceladas = 0;
-
-foreach ($consultas as $consulta) {
-
-    if (
-        $consulta['estado'] === 'Marcada' ||
-        $consulta['estado'] === 'Remarcada'
-    ) {
-        $totalMarcadas++;
-    }
-
-    if ($consulta['estado'] === 'Concluída') {
-        $totalConcluidas++;
-    }
-
-    if ($consulta['estado'] === 'Cancelada') {
-        $totalCanceladas++;
+    } catch (PDOException $e) {
+        error_log('Erro de base de dados em medico/consultas: ' . $e->getMessage());
+        $erro = 'Não foi possível actualizar a consulta. Tenta novamente.';
+    } catch (Exception $e) {
+        $erro = $e->getMessage();
     }
 }
+
+/*
+|--------------------------------------------------------------------------
+| FILTROS (GET)
+|--------------------------------------------------------------------------
+*/
+
+$filtroEstado = trim($_GET['estado'] ?? '');
+$dataInicio   = trim($_GET['data_inicio'] ?? '');
+$dataFim      = trim($_GET['data_fim'] ?? '');
+
+if (!in_array($filtroEstado, $estadosValidos, true)) {
+    $filtroEstado = '';
+}
+if (!validar_data($dataInicio)) {
+    $dataInicio = '';
+}
+if (!validar_data($dataFim)) {
+    $dataFim = '';
+}
+
+$condicoes = ['c.id_medico = :id_medico'];
+$params    = [':id_medico' => $idMedico];
+
+if ($filtroEstado !== '') {
+    $condicoes[] = 'c.estado = :estado';
+    $params[':estado'] = $filtroEstado;
+}
+if ($dataInicio !== '') {
+    $condicoes[] = 'c.data_consulta >= :data_inicio';
+    $params[':data_inicio'] = $dataInicio;
+}
+if ($dataFim !== '') {
+    $condicoes[] = 'c.data_consulta <= :data_fim';
+    $params[':data_fim'] = $dataFim;
+}
+
+$stmt = $pdo->prepare(
+    "SELECT
+        c.id_consulta,
+        c.data_consulta,
+        c.hora,
+        c.duracao_minutos,
+        c.estado,
+        c.motivo,
+        u.nome AS paciente
+     FROM consultas c
+     INNER JOIN pacientes p ON p.id_paciente = c.id_paciente
+     INNER JOIN utilizadores u ON u.id_utilizador = p.id_utilizador
+     WHERE " . implode(' AND ', $condicoes) . "
+     ORDER BY c.data_consulta DESC, c.hora DESC
+     LIMIT 200"
+);
+$stmt->execute($params);
+$consultas = $stmt->fetchAll();
 
 require_once __DIR__ . '/../includes/header.php';
 ?>
 
-<style>
-.accoes-consulta {
-    display: flex !important;
-    flex-direction: column;
-    gap: 8px;
-    min-width: 150px;
-    width: 150px;
-}
+<main class="dashboard-content">
 
-.accoes-consulta a {
-    display: block !important;
-    visibility: visible !important;
-    opacity: 1 !important;
-    padding: 10px 12px;
-    border-radius: 7px;
-    text-align: center;
-    text-decoration: none !important;
-    font-weight: 600;
-    font-size: 13px;
-    color: #ffffff !important;
-    position: relative;
-    z-index: 5;
-}
+    <h1>Minhas consultas</h1>
 
-.botao-detalhes-consulta {
-    background: #2563eb !important;
-}
+    <?php flash_render(); ?>
 
-.botao-historico-consulta {
-    background: #15803d !important;
-}
+    <?php if ($erro !== ''): ?>
+        <div class="alert alert-danger"><?= e($erro) ?></div>
+    <?php endif; ?>
 
-.accoes-consulta a:hover {
-    filter: brightness(0.90);
-}
+    <section class="recent-section">
 
-.coluna-accoes {
-    min-width: 170px;
-    width: 170px;
-}
+        <h2>Filtros</h2>
 
-</style>
+        <form method="GET" action="consultas.php">
 
-<div class="pagina-conteudo">
-
-    <div class="pagina-cabecalho">
-        <div>
-            <h1>Minhas Consultas</h1>
-            <p>Consulte e acompanhe as consultas dos seus pacientes.</p>
-        </div>
-    </div>
-
-    <?php if ($mensagemErro !== ''): ?>
-
-        <div class="alert alert-danger">
-            <?= e($mensagemErro) ?>
-        </div>
-
-    <?php else: ?>
-
-        <!-- Estatísticas -->
-        <div class="dashboard-cards">
-
-            <div class="dashboard-card">
-                <h3>Total de consultas</h3>
-                <p><?= $totalConsultas ?></p>
-            </div>
-
-            <div class="dashboard-card">
-                <h3>Marcadas / Remarcadas</h3>
-                <p><?= $totalMarcadas ?></p>
-            </div>
-
-            <div class="dashboard-card">
-                <h3>Concluídas</h3>
-                <p><?= $totalConcluidas ?></p>
-            </div>
-
-            <div class="dashboard-card">
-                <h3>Canceladas</h3>
-                <p><?= $totalCanceladas ?></p>
-            </div>
-
-        </div>
-
-        <!-- Filtros -->
-        <div class="card">
-
-            <h2>Filtrar consultas</h2>
-
-            <form method="GET" action="consultas.php">
+            <div class="form-grid">
 
                 <div class="form-group">
-                    <label for="paciente">Nome do paciente</label>
-
-                    <input
-                        type="text"
-                        name="paciente"
-                        id="paciente"
-                        value="<?= e($nomePaciente) ?>"
-                        placeholder="Pesquisar paciente..."
-                    >
-                </div>
-
-                <div class="form-group">
-                    <label for="data">Data da consulta</label>
-
-                    <input
-                        type="date"
-                        name="data"
-                        id="data"
-                        value="<?= e($dataConsulta) ?>"
-                    >
-                </div>
-
-                <div class="form-group">
-                    <label for="estado">Estado</label>
-
-                    <select name="estado" id="estado">
-
+                    <label>Estado</label>
+                    <select name="estado">
                         <option value="">Todos os estados</option>
-
-                        <?php foreach ($estadosPermitidos as $estado): ?>
-
+                        <?php foreach ($estadosValidos as $estado): ?>
                             <option
                                 value="<?= e($estado) ?>"
-                                <?= $estadoConsulta === $estado
-                                    ? 'selected'
-                                    : '' ?>
+                                <?= $filtroEstado === $estado ? 'selected' : '' ?>
                             >
                                 <?= e($estado) ?>
                             </option>
-
                         <?php endforeach; ?>
-
                     </select>
                 </div>
 
-                <button type="submit" class="btn btn-primary">
-                    Filtrar
-                </button>
+                <div class="form-group">
+                    <label>Data inicial</label>
+                    <input type="date" name="data_inicio" value="<?= e($dataInicio) ?>">
+                </div>
 
-                <a
-                    href="consultas.php"
-                    class="btn btn-secondary"
-                >
-                    Limpar filtros
-                </a>
-
-            </form>
-
-        </div>
-
-        <!-- Tabela de consultas -->
-        <div class="card">
-
-            <h2>Lista de consultas</h2>
-
-            <div class="table-responsive">
-
-                <table class="table">
-
-                    <thead>
-                        <tr>
-                            <th>Paciente</th>
-                            <th>Telefone</th>
-                            <th>Data</th>
-                            <th>Hora</th>
-                            <th>Duração</th>
-                            <th>Estado</th>
-                            <th class="coluna-accoes">Acções</th>
-                        </tr>
-                    </thead>
-
-                    <tbody>
-
-                        <?php if (empty($consultas)): ?>
-
-                            <tr>
-                                <td colspan="7">
-                                    Não foram encontradas consultas.
-                                </td>
-                            </tr>
-
-                        <?php else: ?>
-
-                            <?php foreach ($consultas as $consulta): ?>
-
-                                <tr>
-
-                                    <td>
-                                        <?= e($consulta['nome_paciente']) ?>
-                                    </td>
-
-                                    <td>
-                                        <?= e(
-                                            $consulta['telefone_paciente']
-                                            ?? 'Não informado'
-                                        ) ?>
-                                    </td>
-
-                                    <td>
-                                        <?= e(date(
-                                            'd/m/Y',
-                                            strtotime(
-                                                $consulta['data_consulta']
-                                            )
-                                        )) ?>
-                                    </td>
-
-                                    <td>
-                                        <?= e(substr(
-                                            $consulta['hora'],
-                                            0,
-                                            5
-                                        )) ?>
-                                    </td>
-
-                                    <td>
-                                        <?= (int) $consulta[
-                                            'duracao_minutos'
-                                        ] ?> minutos
-                                    </td>
-
-                                    <td>
-                                        <span class="estado-consulta">
-                                            <?= e($consulta['estado']) ?>
-                                        </span>
-                                    </td>
-
-                                    <!-- Acções -->
-                                    <td class="coluna-accoes">
-
-                                        <div class="accoes-consulta">
-
-                                            <a
-                                                href="detalhes_consulta.php?id=<?= (int) $consulta['id_consulta'] ?>"
-                                                class="botao-detalhes-consulta"
-                                            >
-                                                Ver detalhes
-                                            </a>
-
-                                            <a
-                                                href="historico-clinico.php"
-                                                class="botao-historico-consulta"
-                                            >
-                                                Histórico clínico
-                                            </a>
-
-                                        </div>
-
-                                    </td>
-
-                                </tr>
-
-                            <?php endforeach; ?>
-
-                        <?php endif; ?>
-
-                    </tbody>
-
-                </table>
+                <div class="form-group">
+                    <label>Data final</label>
+                    <input type="date" name="data_fim" value="<?= e($dataFim) ?>">
+                </div>
 
             </div>
 
+            <div class="form-actions">
+                <button type="submit" class="btn-primary">Aplicar filtros</button>
+                <a href="consultas.php" class="btn-secondary">Limpar filtros</a>
+            </div>
+
+        </form>
+
+    </section>
+
+    <section class="recent-section">
+
+        <h2>Consultas</h2>
+
+        <div class="table-wrapper">
+            <table>
+                <thead>
+                    <tr>
+                        <th>N.º</th>
+                        <th>Paciente</th>
+                        <th>Data</th>
+                        <th>Hora</th>
+                        <th>Duração</th>
+                        <th>Motivo</th>
+                        <th>Estado</th>
+                        <th>Acções</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+
+                    <?php if (empty($consultas)): ?>
+
+                        <tr>
+                            <td colspan="8">Nenhuma consulta encontrada com os critérios seleccionados.</td>
+                        </tr>
+
+                    <?php else: ?>
+
+                        <?php foreach ($consultas as $consulta): ?>
+
+                            <?php
+                            $classeEstado = match ($consulta['estado']) {
+                                'Marcada'   => 'status-active',
+                                'Remarcada' => 'status-pending',
+                                'Concluída' => 'status-completed',
+                                'Cancelada' => 'status-inactive',
+                                default     => ''
+                            };
+                            ?>
+
+                            <tr>
+                                <td><?= (int) $consulta['id_consulta'] ?></td>
+                                <td><?= e($consulta['paciente']) ?></td>
+                                <td><?= e(date('d/m/Y', strtotime($consulta['data_consulta']))) ?></td>
+                                <td><?= e(substr((string) $consulta['hora'], 0, 5)) ?></td>
+                                <td><?= (int) $consulta['duracao_minutos'] ?> min</td>
+                                <td><?= e($consulta['motivo'] ?: 'Não indicado') ?></td>
+                                <td>
+                                    <span class="<?= e($classeEstado) ?>">
+                                        <?= e($consulta['estado']) ?>
+                                    </span>
+                                </td>
+
+                                <td class="actions-cell">
+                                    <a
+                                        href="detalhes_consulta.php?id=<?= (int) $consulta['id_consulta'] ?>"
+                                        class="btn-edit"
+                                    >
+                                        Abrir consulta
+                                    </a>
+
+                                    <?php if (in_array($consulta['estado'], ['Marcada', 'Remarcada'], true)): ?>
+
+                                        <form
+                                            method="POST"
+                                            action="consultas.php"
+                                            onsubmit="return confirm('Confirmas que esta consulta foi concluída?');"
+                                        >
+                                            <?= csrf_field() ?>
+                                            <input type="hidden" name="acao" value="concluir">
+                                            <input
+                                                type="hidden"
+                                                name="id_consulta"
+                                                value="<?= (int) $consulta['id_consulta'] ?>"
+                                            >
+                                            <button type="submit" class="btn-primary">Concluir</button>
+                                        </form>
+
+                                    <?php endif; ?>
+                                </td>
+                            </tr>
+
+                        <?php endforeach; ?>
+
+                    <?php endif; ?>
+
+                </tbody>
+            </table>
         </div>
 
-    <?php endif; ?>
+    </section>
 
-</div>
+</main>
 
 <?php require_once __DIR__ . '/../includes/footer.php'; ?>
-
-

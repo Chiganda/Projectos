@@ -1,4 +1,3 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
@@ -15,24 +14,11 @@ $pesquisa = trim($_GET['pesquisa'] ?? '');
 $tabela = trim($_GET['tabela'] ?? '');
 
 $quantidadeRegistos = 0;
+$tabelasDisponiveis = [];
+$utilizadoresDisponiveis = [];
+$idUtilizadorFiltro = (int) (filter_input(INPUT_GET, 'utilizador', FILTER_VALIDATE_INT) ?: 0);
 
-function validarDataAuditoria($data)
-{
-    if ($data === '') {
-        return true;
-    }
-
-    $partes = explode('-', $data);
-
-    return count($partes) === 3
-        && checkdate(
-            (int) $partes[1],
-            (int) $partes[2],
-            (int) $partes[0]
-        );
-}
-
-if (!validarDataAuditoria($dataInicio) || !validarDataAuditoria($dataFim)) {
+if (!validar_data($dataInicio) || !validar_data($dataFim)) {
     $mensagem = 'Introduza datas válidas.';
     $dataInicio = '';
     $dataFim = '';
@@ -81,6 +67,11 @@ try {
     if ($tabela !== '') {
         $where[] = 'a.tabela = ?';
         $params[] = $tabela;
+    }
+
+    if ($idUtilizadorFiltro > 0) {
+        $where[] = 'a.id_utilizador = ?';
+        $params[] = $idUtilizadorFiltro;
     }
 
     $whereSQL = $where
@@ -134,10 +125,22 @@ try {
 
     $tabelasDisponiveis = $stmt->fetchAll(PDO::FETCH_COLUMN);
 
+    // Utilizadores que têm actividade registada (filtro por utilizador).
+    $stmt = $pdo->query("
+        SELECT DISTINCT u.id_utilizador, u.nome
+        FROM auditoria a
+        INNER JOIN utilizadores u
+            ON u.id_utilizador = a.id_utilizador
+        ORDER BY u.nome ASC
+    ");
+
+    $utilizadoresDisponiveis = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
 } catch (PDOException $erro) {
 
+    error_log('Erro ao carregar auditoria: ' . $erro->getMessage());
+
     $mensagem = 'Não foi possível carregar os registos de auditoria. Verifique a estrutura da tabela auditoria.';
-    $tabelasDisponiveis = [];
 }
 
 // Preparar valores JSON para apresentação.
@@ -225,6 +228,24 @@ require_once __DIR__ . '/../includes/header.php';
                                 <?= $tabela === $nomeTabela ? 'selected' : '' ?>
                             >
                                 <?= e($nomeTabela) ?>
+                            </option>
+                        <?php endforeach; ?>
+
+                    </select>
+                </div>
+
+                <div class="form-group">
+                    <label for="utilizador">Utilizador</label>
+
+                    <select name="utilizador" id="utilizador">
+                        <option value="">Todos os utilizadores</option>
+
+                        <?php foreach ($utilizadoresDisponiveis as $u): ?>
+                            <option
+                                value="<?= (int) $u['id_utilizador'] ?>"
+                                <?= $idUtilizadorFiltro === (int) $u['id_utilizador'] ? 'selected' : '' ?>
+                            >
+                                <?= e($u['nome']) ?>
                             </option>
                         <?php endforeach; ?>
 

@@ -1,35 +1,26 @@
-
 <?php
 
-if (session_status() !== PHP_SESSION_ACTIVE) {
-    session_start();
-}
+require_once __DIR__ . '/includes/bootstrap.php';
 
-// Guardar os parâmetros do cookie.
-$cookieParams = session_get_cookie_params();
-
-// Limpar os dados da sessão.
-$_SESSION = [];
-
-// Remover o cookie da sessão.
-if (ini_get('session.use_cookies')) {
-    setcookie(
-        session_name(),
-        '',
-        [
-            'expires' => time() - 42000,
-            'path' => $cookieParams['path'],
-            'domain' => $cookieParams['domain'],
-            'secure' => $cookieParams['secure'],
-            'httponly' => $cookieParams['httponly'],
-            'samesite' => 'Lax'
-        ]
+// Só aceita POST com token CSRF (um link GET podia terminar a sessão
+// por engano ou por um site externo).
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    redirect(
+        esta_autenticado()
+            ? pagina_inicial(perfil_actual())
+            : 'login.php'
     );
 }
 
-// Destruir a sessão.
-session_destroy();
+// Sessão já expirada: não há nada a validar, vai directo ao login.
+if (!esta_autenticado()) {
+    redirect('login.php');
+}
 
-// Redireccionar para o login.
-header('Location: /TCC-VMC/sisclinic-vmc/login.php');
-exit;
+csrf_validate();
+
+Log::info('logout');
+
+terminar_sessao();
+
+redirect('login.php');

@@ -1,4 +1,3 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
@@ -41,7 +40,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $mensagem = 'O nome do serviço não pode ultrapassar 150 caracteres.';
             $tipoMensagem = 'error';
 
-        } elseif (!is_numeric($precoTexto) || !is_finite((float)$precoTexto)) {
+        } elseif (!preg_match('/^\d+(\.\d{1,2})?$/', $precoTexto)) {
 
             $mensagem = 'Introduza um preço válido.';
             $tipoMensagem = 'error';
@@ -133,6 +132,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
     }
+}
+
+// Post/Redirect/Get: evita repetir a operação ao recarregar a página.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $mensagem !== '' && $tipoMensagem === 'success') {
+    flash_set('sucesso', $mensagem);
+    redirect('admin/servicos.php');
+}
+
+$flash = flash_get();
+
+if ($flash !== null) {
+    $mensagem = $flash['mensagem'];
+    $tipoMensagem = $flash['tipo'] === 'sucesso' ? 'success' : 'error';
 }
 
 // ==========================================

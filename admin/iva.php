@@ -1,4 +1,3 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
@@ -16,11 +15,36 @@ $hoje = date('Y-m-d');
 // FUNÇÕES AUXILIARES
 // ==========================================
 
-function validarDataIVA(string $data): bool
+/**
+ * Taxas já em vigor não se editam (alterariam facturas futuras de forma
+ * retroactiva). Só se editam taxas com data de início futura.
+ * Devolve uma mensagem de erro ou '' se a data for aceitável.
+ */
+function validar_regra_data_iva(PDO $pdo, int $idIVA, string $dataInicio, string $hoje): string
 {
-    $dataObj = DateTime::createFromFormat('!Y-m-d', $data);
+    if ($idIVA > 0) {
+        $stmt = $pdo->prepare('SELECT data_inicio FROM configuracao_iva WHERE id = ?');
+        $stmt->execute([$idIVA]);
+        $dataActual = $stmt->fetchColumn();
 
-    return $dataObj !== false && $dataObj->format('Y-m-d') === $data;
+        if ($dataActual === false) {
+            return 'Configuração de IVA não encontrada.';
+        }
+
+        if ($dataActual <= $hoje) {
+            return 'Taxas já em vigor não podem ser alteradas. Registe uma nova taxa com data de início futura e, se necessário, desactive a anterior.';
+        }
+
+        if ($dataInicio <= $hoje) {
+            return 'A data de início de uma taxa editada deve ser futura.';
+        }
+
+        return '';
+    }
+
+    return $dataInicio < $hoje
+        ? 'A data de início não pode estar no passado.'
+        : '';
 }
 
 // ==========================================
@@ -54,10 +78,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $mensagem = 'Preencha todos os campos obrigatórios.';
             $tipoMensagem = 'error';
 
-        } elseif (
-            !is_numeric($percentagemTexto) ||
-            !is_finite((float)$percentagemTexto)
-        ) {
+        } elseif (!preg_match('/^\d{1,3}(\.\d{1,2})?$/', $percentagemTexto)) {
 
             $mensagem = 'Introduza uma percentagem válida.';
             $tipoMensagem = 'error';
@@ -70,9 +91,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $mensagem = 'A percentagem deve estar entre 0 e 100.';
             $tipoMensagem = 'error';
 
-        } elseif (!validarDataIVA($dataInicio)) {
+        } elseif (!validar_data($dataInicio)) {
 
             $mensagem = 'Introduza uma data válida.';
+            $tipoMensagem = 'error';
+
+        } elseif (($erroRegra = validar_regra_data_iva($pdo, $idIVA, $dataInicio, $hoje)) !== '') {
+
+            $mensagem = $erroRegra;
             $tipoMensagem = 'error';
 
         } else {
@@ -163,6 +189,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
     }
+}
+
+// Post/Redirect/Get: evita repetir a operação ao recarregar a página.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $mensagem !== '' && $tipoMensagem === 'success') {
+    flash_set('sucesso', $mensagem);
+    redirect('admin/iva.php');
+}
+
+$flash = flash_get();
+
+if ($flash !== null) {
+    $mensagem = $flash['mensagem'];
+    $tipoMensagem = $flash['tipo'] === 'sucesso' ? 'success' : 'error';
 }
 
 // ==========================================

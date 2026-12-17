@@ -1,4 +1,3 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
@@ -6,282 +5,8 @@ require_admin();
 
 $pageTitle = 'Detalhes da Factura';
 
-$mensagem = '';
-$tipoMensagem = 'success';
-
-$idFactura = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT);
-$idFacturaPost = null;
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    try {
-        csrf_validate();
-
-        $idFacturaPost = filter_input(INPUT_POST, 'id_factura', FILTER_VALIDATE_INT);
-
-        // Normalizar valores monetários:
-        // 10.499,86 -> 10499.86
-        // 10499,86  -> 10499.86
-        // 10499.86  -> 10499.86
-        $valorOriginal = trim((string) ($_POST['valor_pago'] ?? ''));
-        $valorOriginal = str_replace(' ', '', $valorOriginal);
-
-        if (strpos($valorOriginal, ',') !== false) {
-            $valorOriginal = str_replace('.', '', $valorOriginal);
-            $valorOriginal = str_replace(',', '.', $valorOriginal);
-        }
-
-        $valorPago = filter_var($valorOriginal, FILTER_VALIDATE_FLOAT);
-
-        $formaPagamento = trim($_POST['forma_pagamento'] ?? '');
-        $observacoes = trim($_POST['observacoes'] ?? '');
-
-        $formasPermitidas = [
-            'Dinheiro',
-            'POS',
-            'Transferência',
-            'M-Pesa',
-            'e-Mola'
-        ];
-
-        if (!$idFacturaPost) {
-            throw new Exception('Factura inválida.');
-        }
-
-        if ($valorPago === false || $valorPago <= 0) {
-            throw new Exception('Introduza um valor de pagamento válido. Exemplo: 10.499,86.');
-        }
-
-        if (!in_array($formaPagamento, $formasPermitidas, true)) {
-            throw new Exception('Seleccione uma forma de pagamento válida.');
-        }
-
-        $idUtilizador = (int) ($_SESSION['id_utilizador'] ?? 0);
-
-        if ($idUtilizador <= 0) {
-            throw new Exception('Não foi possível identificar o utilizador responsável pelo pagamento.');
-        }
-
-        $pdo->beginTransaction();
-
-        // Bloquear a factura durante o registo.
-        $stmt = $pdo->prepare("
-            SELECT id_factura, total, estado
-            FROM facturas
-            WHERE id_factura = ?
-            FOR UPDATE
-        ");
-        $stmt->execute([$idFacturaPost]);
-
-        $facturaBloqueada = $stmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$facturaBloqueada) {
-            throw new Exception('Factura não encontrada.');
-        }
-
-        if ($facturaBloqueada['estado'] === 'Cancelada') {
-            throw new Exception('Não é permitido efectuar pagamentos numa factura cancelada.');
-        }
-
-        $totalFactura = round((float) $facturaBloqueada['total'], 2);
-
-        // Calcular o total já recebido.
-        $stmt = $pdo->prepare("
-            SELECT COALESCE(SUM(valor_pago), 0)
-            FROM pagamentos
-            WHERE id_factura = ?
-        ");
-        $stmt->execute([$idFacturaPost]);
-
-        $totalPagoAnterior = round((float) $stmt->fetchColumn(), 2);
-        $saldoAnterior = round($totalFactura - $totalPagoAnterior, 2);
-
-        if ($saldoAnterior <= 0) {
-            throw new Exception('Esta factura já se encontra totalmente paga.');
-        }
-
-        $valorPago = round((float) $valorPago, 2);
-
-        if ($valorPago > $saldoAnterior) {
-            throw new Exception(
-                'O valor introduzido ultrapassa o saldo em dívida de ' .
-                number_format($saldoAnterior, 2, ',', '.') . ' MT.'
-            );
-        }
-
-        // Registar pagamento.
-        $stmt = $pdo->prepare("
-            INSERT INTO pagamentos (
-                id_factura,
-                valor_pago,
-                forma_pagamento,
-                data_pagamento,
-                id_utilizador,
-                observacoes
-            ) VALUES (?, ?, ?, NOW(), ?, ?)
-        ");
-
-        $stmt->execute([
-            $idFacturaPost,
-            $valorPago,
-            $formaPagamento,
-            $idUtilizador,
-            $observacoes !== '' ? $observacoes : null
-        ]);
-
-        // Recalcular o total recebido.
-        $stmt = $pdo->prepare("
-            SELECT COALESCE(SUM(valor_pago), 0)
-            FROM pagamentos
-            WHERE id_factura = ?
-        ");
-        $stmt->execute([$idFacturaPost]);
-
-        $totalPago = round((float) $stmt->fetchColumn(), 2);
-
-        if ($totalPago >= $totalFactura) {
-            $novoEstado = 'Paga';
-        } elseif ($totalPago > 0) {
-            $novoEstado = 'Parcialmente paga';
-        } else {
-            $novoEstado = 'Pendente';
-        }
-
-        // Actualizar o estado da factura.
-        $stmt = $pdo->prepare("
-            UPDATE facturas
-            SET estado = ?
-            WHERE id_factura = ?
-        ");
-
-        definir_utilizador_auditoria();
-
-    try {
-        $stmt->execute([
-            $novoEstado,
-            $idFacturaPost
-        ]);
-    } finally {
-        limpar_utilizador_auditoria();
-    }
-
-        $pdo->commit();
-
-        $_SESSION['flash_factura'] =
-            'Pagamento de ' .
-            number_format($valorPago, 2, ',', '.') .
-            ' MT registado com sucesso.';
-
-        // Redireccionamento com caminho absoluto do projecto.
-        header(
-            'Location: /TCC-VMC/sisclinic-vmc/admin/detalhes_fatura.php?id=' .
-            $idFacturaPost
-        );
-        exit;
-
-    } catch (Throwable $erro) {
-
-        if ($pdo->inTransaction()) {
-            $pdo->rollBack();
-        }
-
-        $mensagem = $erro instanceof PDOException
-            ? 'Não foi possível registar o pagamento. Verifique os dados e tente novamente.'
-            : $erro->getMessage();
-
-        $tipoMensagem = 'danger';
-
-        $idFactura = $idFacturaPost ?? $idFactura;
-    }
-}
-
-// Recuperar mensagem após registo.
-if (!empty($_SESSION['flash_factura'])) {
-    $mensagem = $_SESSION['flash_factura'];
-    $tipoMensagem = 'success';
-    unset($_SESSION['flash_factura']);
-}
-
-// Carregar dados da factura.
-$factura = null;
-$itens = [];
-$pagamentos = [];
-$totalPago = 0;
-$saldo = 0;
-
-if ($idFactura) {
-
-    $stmt = $pdo->prepare("
-        SELECT
-            f.id_factura,
-            f.numero_factura,
-            f.id_paciente,
-            f.id_consulta,
-            f.data_factura,
-            f.subtotal,
-            f.percentagem_iva,
-            f.valor_iva,
-            f.total,
-            f.estado,
-            u.nome AS nome_paciente,
-            u.email,
-            u.telefone,
-            p.bi
-        FROM facturas f
-        INNER JOIN pacientes p
-            ON p.id_paciente = f.id_paciente
-        INNER JOIN utilizadores u
-            ON u.id_utilizador = p.id_utilizador
-        WHERE f.id_factura = ?
-        LIMIT 1
-    ");
-
-    $stmt->execute([$idFactura]);
-    $factura = $stmt->fetch(PDO::FETCH_ASSOC);
-
-    if ($factura) {
-
-        // Itens da factura.
-        $stmt = $pdo->prepare("
-            SELECT descricao, quantidade, preco, subtotal
-            FROM itens_factura
-            WHERE id_factura = ?
-            ORDER BY id_item ASC
-        ");
-
-        $stmt->execute([$idFactura]);
-        $itens = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-        // Histórico de pagamentos.
-        $stmt = $pdo->prepare("
-            SELECT
-                pg.id_pagamento,
-                pg.valor_pago,
-                pg.forma_pagamento,
-                pg.data_pagamento,
-                pg.observacoes,
-                u.nome AS nome_utilizador
-            FROM pagamentos pg
-            LEFT JOIN utilizadores u
-                ON u.id_utilizador = pg.id_utilizador
-            WHERE pg.id_factura = ?
-            ORDER BY pg.data_pagamento DESC, pg.id_pagamento DESC
-        ");
-
-        $stmt->execute([$idFactura]);
-        $pagamentos = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-        $stmt = $pdo->prepare("
-            SELECT COALESCE(SUM(valor_pago), 0)
-            FROM pagamentos
-            WHERE id_factura = ?
-        ");
-
-        $stmt->execute([$idFactura]);
-        $totalPago = round((float) $stmt->fetchColumn(), 2);
-
-        $saldo = round((float) $factura['total'] - $totalPago, 2);
-    }
-}
+// O controlador trata do pedido e devolve as variáveis usadas na vista.
+extract((new FacturaController($pdo, 'admin'))->ver());
 
 require_once __DIR__ . '/../includes/header.php';
 ?>
@@ -293,6 +18,13 @@ require_once __DIR__ . '/../includes/header.php';
             <h2>Detalhes da Factura</h2>
             <p>Consulta da factura e gestão dos pagamentos.</p>
         </div>
+
+        <?php if (!empty($factura)): ?>
+            <a href="<?= htmlspecialchars(url('pdf.php?tipo=factura&id=' . (int) $factura['id_factura']), ENT_QUOTES) ?>" class="btn-primary" target="_blank">
+                Gerar PDF
+            </a>
+
+        <?php endif; ?>
 
         <a href="facturas.php" class="btn-secondary">
             Voltar às facturas
@@ -467,7 +199,7 @@ require_once __DIR__ . '/../includes/header.php';
 
                 <form
                     method="POST"
-                    action="/TCC-VMC/sisclinic-vmc/admin/detalhes_fatura.php?id=<?= (int) $factura['id_factura'] ?>"
+                    action="<?= e(url('admin/detalhes_fatura.php?id=' . (int) $factura['id_factura'])) ?>"
                 >
 
                     <?= csrf_field() ?>
@@ -494,7 +226,8 @@ require_once __DIR__ . '/../includes/header.php';
 
                             <small>
                                 Saldo disponível:
-                                <?= number_format($saldo, 2, ',', '.') ?> MT
+                                <?= number_format($saldo, 2, ',', '.') ?> MT.
+                                Use a vírgula para os cêntimos.
                             </small>
                         </div>
 

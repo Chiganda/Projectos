@@ -1,4 +1,3 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
@@ -8,6 +7,12 @@ $pageTitle = 'Gestão de Pacientes';
 
 $mensagem = '';
 $tipoMensagem = 'success';
+
+// Mensagem guardada antes do redirect (evita reenvio do formulário com F5).
+if ($flash = flash_get()) {
+    $mensagem = $flash['mensagem'];
+    $tipoMensagem = $flash['tipo'] === 'sucesso' ? 'success' : 'error';
+}
 
 // ========================================
 // PROCESSAR FORMULÁRIOS
@@ -59,9 +64,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $tipoMensagem = 'error';
 
         } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
-
-            $mensagem = 'Introduz um email válido.';
-            $tipoMensagem = 'error';
+    $mensagem = 'Introduz um email válido.';
+    $tipoMensagem = 'error';
+} elseif (!validar_telefone($telefone) || !validar_telefone($telefoneEmergencia)) {
+    $mensagem = 'Introduz um telefone válido (ex.: 84 123 4567 ou +258 84 123 4567).';
+    $tipoMensagem = 'error';
+} elseif (!preg_match('/^[A-Za-z0-9._-]{3,50}$/', $username)) {
+    $mensagem = 'O username deve ter entre 3 e 50 caracteres (letras, números, ponto, hífen ou _).';
+    $tipoMensagem = 'error';
+} elseif (!preg_match('/^[A-Za-z0-9]{6,20}$/', $bi)) {
+    $mensagem = 'O número do BI deve ter entre 6 e 20 letras ou números, sem espaços.';
+    $tipoMensagem = 'error';
+} elseif (mb_strlen($endereco) > 255 || mb_strlen($alergias) > 1000) {
+    $mensagem = 'O endereço (máx. 255) ou as alergias (máx. 1000 caracteres) são demasiado longos.';
+    $tipoMensagem = 'error';
 
         } elseif (!in_array($sexo, $sexosValidos, true)) {
 
@@ -81,7 +97,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 (int)substr($dataNascimento, 8, 2),
                 (int)substr($dataNascimento, 0, 4)
             ) ||
-            $dataNascimento > date('Y-m-d')
+            $dataNascimento > date('Y-m-d') ||
+            $dataNascimento < date('Y-m-d', strtotime('-120 years'))
         ) {
 
             $mensagem = 'A data de nascimento é inválida.';
@@ -104,15 +121,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $pdo->beginTransaction();
 
                 // LOCALIZAR PERFIL PACIENTE
-                $stmtPerfil = $pdo->prepare(
-                    "SELECT id_perfil
-                     FROM perfis
-                     WHERE LOWER(nome) = 'paciente'
-                     LIMIT 1"
-                );
+                $idPerfilPaciente = false;
 
-                $stmtPerfil->execute();
-                $idPerfilPaciente = $stmtPerfil->fetchColumn();
+foreach ($pdo->query('SELECT id_perfil, nome FROM perfis') as $perfilLinha) {
+    if (perfil_chave($perfilLinha['nome']) === PERFIL_PACIENTE) {
+        $idPerfilPaciente = (int) $perfilLinha['id_perfil'];
+        break;
+    }
+}
 
                 if (!$idPerfilPaciente) {
                     throw new Exception(
@@ -247,15 +263,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $pdo->commit();
 
-            } catch (PDOException $e) {
-
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
-
-                error_log('Erro ao guardar paciente: ' . $e->getMessage());
-
-                $mensagem = 'Não foi possível guardar. Verifica se o BI, email ou username já estão registados.';
+flash_set('sucesso', $mensagem);
+redirect('admin/pacientes.php');
+} catch (PDOException $e) {
+    if ($pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
+    error_log('Erro ao guardar paciente: ' . $e->getMessage());
+    $mensagem = ((int) ($e->errorInfo[1] ?? 0)) === 1062
+        ? 'O BI, o email ou o username já estão registados noutro utilizador.'
+        : 'Não foi possível guardar o paciente. Tenta novamente.';
                 $tipoMensagem = 'error';
 
             } catch (Exception $e) {
@@ -270,37 +287,156 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
-    // DESACTIVAR PACIENTE
+    // DESACTIVAR PACIENTE (ficha e conta de acesso)
     if ($acao === 'desactivar') {
-
         $id = (int)($_POST['id_paciente'] ?? 0);
 
-        $stmt = $pdo->prepare(
-            "UPDATE pacientes
-             SET deleted_at = NOW()
-             WHERE id_paciente = ?
-             AND deleted_at IS NULL"
-        );
+        try {
+            $pdo->beginTransaction();
 
-        $stmt->execute([$id]);
+            $stmt = $pdo->prepare(
+                "SELECT id_utilizador
+                 FROM pacientes
+                 WHERE id_paciente = ?
+                   AND deleted_at IS NULL
+                 FOR UPDATE"
+            );
+            $stmt->execute([$id]);
+            $idUtilizador = $stmt->fetchColumn();
 
-        $mensagem = 'Registo do paciente desactivado.';
+            if (!$idUtilizador) {
+                throw new Exception('Paciente não encontrado ou já desactivado.');
+            }
+
+            // Consultas por realizar.
+            $stmt = $pdo->prepare(
+                "SELECT COUNT(*)
+                 FROM consultas
+                 WHERE id_paciente = ?
+                   AND estado IN ('Marcada', 'Remarcada')
+                   AND data_consulta >= ?"
+            );
+            $stmt->execute([$id, date('Y-m-d')]);
+            $consultasPendentes = (int) $stmt->fetchColumn();
+
+            if ($consultasPendentes > 0) {
+                throw new Exception(
+                    'Não é possível desactivar este paciente: tem '
+                    . $consultasPendentes
+                    . ' consulta(s) por realizar. Cancela ou remarca-as primeiro.'
+                );
+            }
+
+            // Facturas por liquidar.
+            $stmt = $pdo->prepare(
+                "SELECT COUNT(*)
+                 FROM facturas
+                 WHERE id_paciente = ?
+                   AND estado IN ('Pendente', 'Parcialmente paga')"
+            );
+            $stmt->execute([$id]);
+            $facturasAbertas = (int) $stmt->fetchColumn();
+
+            if ($facturasAbertas > 0) {
+                throw new Exception(
+                    'Não é possível desactivar este paciente: tem '
+                    . $facturasAbertas
+                    . ' factura(s) por liquidar.'
+                );
+            }
+
+            // Ficha e conta são desactivadas em conjunto, para o paciente
+            // deixar de conseguir iniciar sessão.
+            $stmt = $pdo->prepare(
+                "UPDATE pacientes
+                 SET deleted_at = NOW()
+                 WHERE id_paciente = ?"
+            );
+            $stmt->execute([$id]);
+
+            $stmt = $pdo->prepare(
+                "UPDATE utilizadores
+                 SET deleted_at = NOW()
+                 WHERE id_utilizador = ?
+                   AND deleted_at IS NULL"
+            );
+            $stmt->execute([$idUtilizador]);
+
+            $pdo->commit();
+
+            flash_set('sucesso', 'Registo do paciente desactivado.');
+            redirect('admin/pacientes.php');
+
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+
+            if ($e instanceof PDOException) {
+                error_log('Erro ao desactivar paciente: ' . $e->getMessage());
+                $mensagem = 'Não foi possível desactivar o paciente.';
+            } else {
+                $mensagem = $e->getMessage();
+            }
+
+            $tipoMensagem = 'error';
+        }
     }
 
-    // REACTIVAR PACIENTE
+    // REACTIVAR PACIENTE (ficha e conta de acesso)
     if ($acao === 'activar') {
-
         $id = (int)($_POST['id_paciente'] ?? 0);
 
-        $stmt = $pdo->prepare(
-            "UPDATE pacientes
-             SET deleted_at = NULL
-             WHERE id_paciente = ?"
-        );
+        try {
+            $pdo->beginTransaction();
 
-        $stmt->execute([$id]);
+            $stmt = $pdo->prepare(
+                "SELECT id_utilizador
+                 FROM pacientes
+                 WHERE id_paciente = ?
+                   AND deleted_at IS NOT NULL
+                 FOR UPDATE"
+            );
+            $stmt->execute([$id]);
+            $idUtilizador = $stmt->fetchColumn();
 
-        $mensagem = 'Registo do paciente reactivado.';
+            if (!$idUtilizador) {
+                throw new Exception('Paciente não encontrado ou já activo.');
+            }
+
+            $stmt = $pdo->prepare(
+                "UPDATE utilizadores
+                 SET deleted_at = NULL
+                 WHERE id_utilizador = ?"
+            );
+            $stmt->execute([$idUtilizador]);
+
+            $stmt = $pdo->prepare(
+                "UPDATE pacientes
+                 SET deleted_at = NULL
+                 WHERE id_paciente = ?"
+            );
+            $stmt->execute([$id]);
+
+            $pdo->commit();
+
+            flash_set('sucesso', 'Registo do paciente reactivado.');
+            redirect('admin/pacientes.php');
+
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+
+            if ($e instanceof PDOException) {
+                error_log('Erro ao reactivar paciente: ' . $e->getMessage());
+                $mensagem = 'Não foi possível reactivar o paciente.';
+            } else {
+                $mensagem = $e->getMessage();
+            }
+
+            $tipoMensagem = 'error';
+        }
     }
 }
 

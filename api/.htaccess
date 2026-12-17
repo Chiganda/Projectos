@@ -1,0 +1,14 @@
+# Todos os pedidos à API passam pelo index.php (router).
+Options -Indexes
+DirectorySlash Off
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # O Apache (CGI/FastCGI) por vezes não passa o cabeçalho Authorization ao PHP.
+    RewriteCond %{HTTP:Authorization} .
+    RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteRule ^ index.php [L]
+</IfModule>

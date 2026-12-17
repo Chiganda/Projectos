@@ -1,4 +1,3 @@
-
 <?php
 
 require_once __DIR__ . '/../includes/bootstrap.php';
@@ -43,10 +42,38 @@ $consultasPendentes = (int) $pdo->query(
        AND data_consulta >= CURDATE()"
 )->fetchColumn();
 
-$facturasPendentes = (int) $pdo->query(
-    "SELECT COUNT(*)
-     FROM facturas
-     WHERE estado = 'Pendente'"
+// Facturas por pagar (pendentes e parcialmente pagas) e valor em dívida.
+$resumoFacturas = $pdo->query(
+    "SELECT
+        COUNT(*) AS quantidade,
+        COALESCE(SUM(f.total - COALESCE(pg.pago, 0)), 0) AS em_divida
+     FROM facturas f
+     LEFT JOIN (
+         SELECT id_factura, SUM(valor_pago) AS pago
+         FROM pagamentos
+         GROUP BY id_factura
+     ) pg ON pg.id_factura = f.id_factura
+     WHERE f.estado IN ('Pendente', 'Parcialmente paga')"
+)->fetch(PDO::FETCH_ASSOC);
+
+$facturasPendentes = (int) $resumoFacturas['quantidade'];
+$valorEmDivida = (float) $resumoFacturas['em_divida'];
+
+// Receitas (pagamentos recebidos) do mês corrente.
+$receitasMes = (float) $pdo->query(
+    "SELECT COALESCE(SUM(valor_pago), 0)
+     FROM pagamentos
+     WHERE data_pagamento >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
+       AND data_pagamento < DATE_FORMAT(CURDATE() + INTERVAL 1 MONTH, '%Y-%m-01')"
+)->fetchColumn();
+
+// Sem taxa de IVA aplicável hoje não é possível emitir facturas.
+$semIvaActivo = !$pdo->query(
+    "SELECT 1
+     FROM configuracao_iva
+     WHERE activo = 1
+       AND data_inicio <= CURDATE()
+     LIMIT 1"
 )->fetchColumn();
 
 // ========================================
@@ -95,6 +122,14 @@ require_once __DIR__ . '/../includes/header.php';
 
     <p>Resumo da actividade clínica e administrativa.</p>
 
+    <?php if ($semIvaActivo): ?>
+        <div class="alert alert-danger">
+            Não existe nenhuma taxa de IVA activa e aplicável à data de hoje:
+            não é possível emitir facturas.
+            <a href="iva.php">Configurar o IVA</a>.
+        </div>
+    <?php endif; ?>
+
     <!-- ========================================
          INDICADORES GERAIS
     ========================================= -->
@@ -127,8 +162,17 @@ require_once __DIR__ . '/../includes/header.php';
         </article>
 
         <article class="stat-card">
-            <h2>Facturas pendentes</h2>
+            <h2>Facturas por pagar</h2>
             <p><?= $facturasPendentes ?></p>
+            <small>
+                Em dívida:
+                <?= number_format($valorEmDivida, 2, ',', '.') ?> MT
+            </small>
+        </article>
+
+        <article class="stat-card">
+            <h2>Receitas do mês</h2>
+            <p><?= number_format($receitasMes, 2, ',', '.') ?> MT</p>
         </article>
 
     </section>
@@ -168,6 +212,36 @@ require_once __DIR__ . '/../includes/header.php';
             <a href="consultas.php" class="stat-card">
                 <h2>Consultas</h2>
                 <p>Gerir marcações e consultas</p>
+            </a>
+
+            <a href="disponibilidade.php" class="stat-card">
+                <h2>Disponibilidade</h2>
+                <p>Horários de atendimento dos médicos</p>
+            </a>
+
+            <a href="servicos.php" class="stat-card">
+                <h2>Serviços</h2>
+                <p>Gerir serviços e preços</p>
+            </a>
+
+            <a href="facturas.php" class="stat-card">
+                <h2>Facturas</h2>
+                <p>Emitir e consultar facturas</p>
+            </a>
+
+            <a href="pagamentos.php" class="stat-card">
+                <h2>Pagamentos</h2>
+                <p>Acompanhar pagamentos recebidos</p>
+            </a>
+
+            <a href="relatorios.php" class="stat-card">
+                <h2>Relatórios</h2>
+                <p>Relatórios financeiros</p>
+            </a>
+
+            <a href="perfis.php" class="stat-card">
+                <h2>Perfis</h2>
+                <p>Perfis de acesso e permissões</p>
             </a>
 
             <a href="auditoria.php" class="stat-card">

@@ -7,26 +7,8 @@ require_medico();
 
 $pageTitle = 'Dashboard Médico';
 
-// Identificar o médico autenticado.
-$idUtilizador = (int) $_SESSION['id_utilizador'];
-
-$stmtMedico = $pdo->prepare("
-    SELECT id_medico
-    FROM medicos
-    WHERE id_utilizador = :id_utilizador
-      AND deleted_at IS NULL
-    LIMIT 1
-");
-$stmtMedico->execute([':id_utilizador' => $idUtilizador]);
-
-$medico = $stmtMedico->fetch();
-
-if (!$medico) {
-    http_response_code(403);
-    exit('Não foi encontrado um registo médico associado a esta conta.');
-}
-
-$idMedico = (int) $medico['id_medico'];
+// O id_medico vem sempre da sessão (nunca de GET/POST).
+$idMedico = medico_actual_id();
 
 // Estatísticas das consultas.
 $stmtEstatisticas = $pdo->prepare("

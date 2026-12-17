@@ -1,11 +1,35 @@
 <?php
 
-ini_set('display_errors', '1');
-error_reporting(E_ALL);
-
 require_once __DIR__ . '/includes/bootstrap.php';
 
+// Já autenticado: segue para o painel do perfil.
+if (esta_autenticado()) {
+    $destino = pagina_inicial(perfil_actual());
+
+    // Perfil sem página inicial: termina a sessão em vez de entrar em ciclo.
+    if ($destino === 'login.php') {
+        terminar_sessao();
+        redirect('login.php?semperfil=1');
+    }
+
+    redirect($destino);
+}
+
 $erro = '';
+
+if (isset($_GET['expirou'])) {
+    $erro = 'A sessão expirou por inactividade. Inicia sessão novamente.';
+} elseif (isset($_GET['desactivado'])) {
+    $erro = 'A tua conta já não está activa. Contacta o administrador.';
+} elseif (isset($_GET['semperfil'])) {
+    $erro = 'O teu perfil não tem acesso configurado. Contacta o administrador.';
+}
+
+// Limite de tentativas falhadas (tabela tentativas_login, ver database/sisclinic_vmc.sql).
+const LOGIN_MAX_TENTATIVAS = 5;
+const LOGIN_JANELA_MINUTOS = 15;
+const LOGIN_MAX_POR_IP = 30;   // contra tentativas com muitos nomes de utilizador
+$ipCliente = substr((string) ($_SERVER['REMOTE_ADDR'] ?? ''), 0, 45);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_validate();
@@ -13,8 +37,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $username = trim($_POST['username'] ?? '');
     $password = $_POST['password'] ?? '';
 
+    $bloqueado = false;
+
+    if ($username !== '') {
+        try {
+            $stmt = $pdo->prepare(
+                'SELECT COUNT(*)
+                 FROM tentativas_login
+                 WHERE username = ?
+                   AND ip = ?
+                   AND data_hora >= (NOW() - INTERVAL ' . LOGIN_JANELA_MINUTOS . ' MINUTE)'
+            );
+            $stmt->execute([mb_substr($username, 0, 100), $ipCliente]);
+            $bloqueado = (int) $stmt->fetchColumn() >= LOGIN_MAX_TENTATIVAS;
+        } catch (PDOException $e) {
+            // Tabela ainda não criada: o login continua a funcionar sem limite.
+            error_log('tentativas_login indisponível: ' . $e->getMessage());
+        }
+    }
+
+    // Limite por IP (várias contas testadas a partir do mesmo sítio).
+    try {
+        $stmt = $pdo->prepare(
+            'SELECT COUNT(*)
+             FROM tentativas_login
+             WHERE ip = ?
+               AND data_hora >= (NOW() - INTERVAL ' . LOGIN_JANELA_MINUTOS . ' MINUTE)'
+        );
+        $stmt->execute([$ipCliente]);
+
+        if ((int) $stmt->fetchColumn() >= LOGIN_MAX_POR_IP) {
+            $bloqueado = true;
+        }
+    } catch (PDOException $e) {
+        error_log('tentativas_login indisponível: ' . $e->getMessage());
+    }
+
     if ($username === '' || $password === '') {
         $erro = 'Preenche o utilizador e a palavra-passe.';
+    } elseif ($bloqueado) {
+        $erro = 'Demasiadas tentativas falhadas. Aguarda ' . LOGIN_JANELA_MINUTOS . ' minutos e tenta novamente.';
+        Log::aviso('login_bloqueado', 'Demasiadas tentativas falhadas.', ['username' => $username]);
     } else {
         $sql = "
             SELECT
@@ -38,23 +101,60 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $utilizador = $stmt->fetch();
 
-        if ($utilizador && password_verify($password, $utilizador['senha'])) {
-            session_regenerate_id(true);
-
-            $_SESSION['id_utilizador'] = (int) $utilizador['id_utilizador'];
-            $_SESSION['nome']          = $utilizador['nome'];
-            $_SESSION['perfil']        = $utilizador['perfil'];
-
-            // Identificar o perfil do utilizador e obter a página inicial
-            $perfil = perfil_chave($utilizador['perfil']);
-            $pagina = ltrim(pagina_inicial($perfil), '/');
-
-            // Redirecionar para o painel correcto
-            header('Location: /TCC-VMC/sisclinic-vmc/' . $pagina);
-            exit;
+        // Se a conta não existe, faz na mesma um cálculo de hash para que o
+        // tempo de resposta não revele que o utilizador não existe.
+        if (!$utilizador) {
+            password_hash($password, PASSWORD_DEFAULT);
         }
 
-        $erro = 'Credenciais inválidas.';
+        if ($utilizador && password_verify($password, $utilizador['senha'])) {
+            $destino = pagina_inicial(perfil_chave($utilizador['perfil']));
+
+            if ($destino === 'login.php') {
+                $erro = 'O teu perfil não tem acesso configurado. Contacta o administrador.';
+                Log::aviso('login_sem_perfil', 'Perfil sem página inicial.', [
+                    'id_utilizador' => (int) $utilizador['id_utilizador'],
+                    'perfil'        => $utilizador['perfil'],
+                ]);
+            } else {
+                try {
+                    $pdo->prepare('DELETE FROM tentativas_login WHERE username = ? AND ip = ?')
+                        ->execute([mb_substr($username, 0, 100), $ipCliente]);
+                } catch (PDOException $e) {
+                    error_log('tentativas_login indisponível: ' . $e->getMessage());
+                }
+
+                session_regenerate_id(true);
+                unset($_SESSION['csrf_token']);   // novo token após o login
+
+                $_SESSION['id_utilizador']     = (int) $utilizador['id_utilizador'];
+                $_SESSION['nome']              = $utilizador['nome'];
+                $_SESSION['perfil']            = $utilizador['perfil'];
+                $_SESSION['ultima_actividade'] = time();
+
+                Log::info('login_ok', '', [
+                    'id_utilizador' => (int) $utilizador['id_utilizador'],
+                    'perfil'        => $utilizador['perfil'],
+                ]);
+
+                redirect($destino);
+            }
+        } else {
+            try {
+                $pdo->prepare('INSERT INTO tentativas_login (username, ip) VALUES (?, ?)')
+                    ->execute([mb_substr($username, 0, 100), $ipCliente]);
+
+                // Limpeza ocasional de registos com mais de um dia.
+                if (random_int(1, 50) === 1) {
+                    $pdo->exec('DELETE FROM tentativas_login WHERE data_hora < (NOW() - INTERVAL 1 DAY)');
+                }
+            } catch (PDOException $e) {
+                error_log('tentativas_login indisponível: ' . $e->getMessage());
+            }
+
+            $erro = 'Credenciais inválidas.';
+            Log::aviso('login_falhado', 'Credenciais inválidas.', ['username' => $username]);
+        }
     }
 }
 ?>
@@ -135,6 +235,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 id="username"
                 name="username"
                 autocomplete="username"
+                autofocus
                 required
             >
 

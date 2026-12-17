@@ -132,8 +132,6 @@ try {
 
 <div class="pagina-detalhes-prescricao">
 
-    <?php require_once __DIR__ . '/../includes/sidebar.php'; ?>
-
     <main class="conteudo-detalhes-prescricao">
 
         <div class="cabecalho-detalhes">
@@ -332,6 +330,13 @@ try {
                 >
                     Ver consulta associada
                 </a>
+
+                <?php if ($prescricao['estado'] === 'Activa'): ?>
+                    <a href="<?= htmlspecialchars(url('pdf.php?tipo=receita&id=' . (int) $prescricao['id_prescricao']), ENT_QUOTES) ?>" class="botao-consulta" target="_blank">
+                        Gerar receita em PDF
+                    </a>
+
+                <?php endif; ?>
 
                 <a href="prescricoes.php" class="botao-voltar">
                     Voltar às prescrições

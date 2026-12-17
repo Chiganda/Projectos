@@ -14,6 +14,9 @@ $mensagemSucesso = '';
 
 $prescricoes = [];
 $consultasDisponiveis = [];
+$unidadesDispensaDisponiveis = [];
+$opcoesUnidadesHtml = '';
+
 $totalRegistos = 0;
 $totalPaginas = 1;
 
@@ -50,7 +53,6 @@ if (empty($_SESSION['csrf_prescricoes'])) {
 
 $csrfToken = $_SESSION['csrf_prescricoes'];
 
-// Mensagens após redireccionamento
 if (!empty($_SESSION['flash_prescricoes'])) {
     $mensagemSucesso = $_SESSION['flash_prescricoes'];
     unset($_SESSION['flash_prescricoes']);
@@ -79,6 +81,42 @@ try {
 
     $idMedico = (int) $medico['id_medico'];
 
+    // Obter unidades existentes no catálogo da farmácia
+    $stmtUnidades = $pdo->query("
+        SELECT DISTINCT TRIM(unidade_medida) AS unidade_medida
+        FROM medicamentos
+        WHERE deleted_at IS NULL
+          AND unidade_medida IS NOT NULL
+          AND TRIM(unidade_medida) <> ''
+        ORDER BY unidade_medida ASC
+    ");
+
+    $unidadesEncontradas = $stmtUnidades->fetchAll(PDO::FETCH_COLUMN);
+
+    foreach ($unidadesEncontradas as $unidade) {
+        $unidade = trim((string) $unidade);
+
+        if ($unidade !== '' && strlen($unidade) <= 50) {
+            $unidadesDispensaDisponiveis[] = $unidade;
+        }
+    }
+
+    $unidadesDispensaDisponiveis = array_values(
+        array_unique($unidadesDispensaDisponiveis)
+    );
+
+    // Construir opções HTML a partir do catálogo
+    $opcoesUnidadesHtml = '';
+
+    foreach ($unidadesDispensaDisponiveis as $unidade) {
+        $unidadeEscapada = prescricao_esc($unidade);
+
+        $opcoesUnidadesHtml .=
+            '<option value="' . $unidadeEscapada . '">' .
+            $unidadeEscapada .
+            '</option>';
+    }
+
     // Processar formulário
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
@@ -88,7 +126,9 @@ try {
             !is_string($tokenRecebido) ||
             !hash_equals($csrfToken, $tokenRecebido)
         ) {
-            throw new RuntimeException('Sessão inválida. Actualize a página e tente novamente.');
+            throw new RuntimeException(
+                'Sessão inválida. Actualize a página e tente novamente.'
+            );
         }
 
         $acao = $_POST['acao'] ?? '';
@@ -147,6 +187,7 @@ try {
             $frequencias = $_POST['frequencia'] ?? [];
             $duracoes = $_POST['duracao'] ?? [];
             $quantidades = $_POST['quantidade'] ?? [];
+            $unidadesDispensa = $_POST['unidade_dispensa'] ?? [];
             $instrucoes = $_POST['instrucoes'] ?? [];
 
             if (
@@ -155,9 +196,16 @@ try {
                 !is_array($frequencias) ||
                 !is_array($duracoes) ||
                 !is_array($quantidades) ||
+                !is_array($unidadesDispensa) ||
                 !is_array($instrucoes)
             ) {
                 throw new RuntimeException('Dados dos medicamentos inválidos.');
+            }
+
+            if (empty($unidadesDispensaDisponiveis)) {
+                throw new RuntimeException(
+                    'Não existem unidades configuradas no catálogo da farmácia.'
+                );
             }
 
             $itens = [];
@@ -165,7 +213,9 @@ try {
             $totalLinhas = count($nomes);
 
             if ($totalLinhas > 20) {
-                throw new RuntimeException('Pode adicionar no máximo 20 medicamentos por prescrição.');
+                throw new RuntimeException(
+                    'Pode adicionar no máximo 20 medicamentos por prescrição.'
+                );
             }
 
             for ($i = 0; $i < $totalLinhas; $i++) {
@@ -175,6 +225,7 @@ try {
                 $frequencia = trim((string) ($frequencias[$i] ?? ''));
                 $duracao = trim((string) ($duracoes[$i] ?? ''));
                 $quantidade = trim((string) ($quantidades[$i] ?? ''));
+                $unidadeDispensa = trim((string) ($unidadesDispensa[$i] ?? ''));
                 $instrucao = trim((string) ($instrucoes[$i] ?? ''));
 
                 // Ignorar linhas completamente vazias
@@ -184,6 +235,7 @@ try {
                     $frequencia === '' &&
                     $duracao === '' &&
                     $quantidade === '' &&
+                    $unidadeDispensa === '' &&
                     $instrucao === ''
                 ) {
                     continue;
@@ -193,10 +245,12 @@ try {
                     $nome === '' ||
                     $dosagem === '' ||
                     $frequencia === '' ||
-                    $duracao === ''
+                    $duracao === '' ||
+                    $quantidade === '' ||
+                    $unidadeDispensa === ''
                 ) {
                     throw new RuntimeException(
-                        'Preencha medicamento, dosagem, frequência e duração em cada linha utilizada.'
+                        'Preencha medicamento, dosagem, frequência, duração, quantidade e unidade de dispensa em cada linha utilizada.'
                     );
                 }
 
@@ -205,9 +259,51 @@ try {
                     strlen($dosagem) > 100 ||
                     strlen($frequencia) > 150 ||
                     strlen($duracao) > 100 ||
-                    strlen($quantidade) > 100
+                    strlen($unidadeDispensa) > 50
                 ) {
-                    throw new RuntimeException('Um dos campos do medicamento ultrapassa o tamanho permitido.');
+                    throw new RuntimeException(
+                        'Um dos campos do medicamento ultrapassa o tamanho permitido.'
+                    );
+                }
+
+                // Validar quantidade numérica positiva
+                if (!preg_match('/^\d+(?:[.,]\d{1,2})?$/D', $quantidade)) {
+                    throw new RuntimeException(
+                        'A quantidade deve ser um número positivo, com no máximo duas casas decimais.'
+                    );
+                }
+
+                $quantidadeNumerica = (float) str_replace(',', '.', $quantidade);
+
+                if ($quantidadeNumerica <= 0) {
+                    throw new RuntimeException(
+                        'A quantidade a dispensar deve ser superior a zero.'
+                    );
+                }
+
+                // Validar unidade contra o catálogo
+                if (!in_array(
+                    $unidadeDispensa,
+                    $unidadesDispensaDisponiveis,
+                    true
+                )) {
+                    throw new RuntimeException(
+                        'A unidade de dispensa seleccionada não existe no catálogo da farmácia.'
+                    );
+                }
+
+                $quantidadeFormatada = rtrim(
+                    rtrim(number_format($quantidadeNumerica, 2, '.', ''), '0'),
+                    '.'
+                );
+
+                $quantidadeComUnidade =
+                    $quantidadeFormatada . ' ' . $unidadeDispensa;
+
+                if (strlen($quantidadeComUnidade) > 100) {
+                    throw new RuntimeException(
+                        'A quantidade e a unidade ultrapassam o tamanho permitido.'
+                    );
                 }
 
                 $itens[] = [
@@ -215,13 +311,15 @@ try {
                     'dosagem' => $dosagem,
                     'frequencia' => $frequencia,
                     'duracao' => $duracao,
-                    'quantidade' => $quantidade !== '' ? $quantidade : null,
+                    'quantidade' => $quantidadeComUnidade,
                     'instrucoes' => $instrucao !== '' ? $instrucao : null
                 ];
             }
 
             if (empty($itens)) {
-                throw new RuntimeException('Adicione pelo menos um medicamento à prescrição.');
+                throw new RuntimeException(
+                    'Adicione pelo menos um medicamento à prescrição.'
+                );
             }
 
             // Guardar prescrição e medicamentos numa transacção
@@ -286,7 +384,10 @@ try {
 
                 $pdo->commit();
 
-                $_SESSION['flash_prescricoes'] = 'Prescrição registada com sucesso.';
+                (new NotificacaoService($pdo))->prescricaoEmitida($idPrescricao);
+
+                $_SESSION['flash_prescricoes'] =
+                    'Prescrição registada com sucesso.';
 
                 header('Location: prescricoes.php');
                 exit;
@@ -334,7 +435,8 @@ try {
                 );
             }
 
-            $_SESSION['flash_prescricoes'] = 'Prescrição cancelada com sucesso.';
+            $_SESSION['flash_prescricoes'] =
+                'Prescrição cancelada com sucesso.';
 
             header('Location: prescricoes.php');
             exit;
@@ -389,7 +491,10 @@ try {
 
     if ($dataSelecionada !== '') {
 
-        $dataFiltroValida = DateTime::createFromFormat('!Y-m-d', $dataSelecionada);
+        $dataFiltroValida = DateTime::createFromFormat(
+            '!Y-m-d',
+            $dataSelecionada
+        );
 
         if (
             $dataFiltroValida &&
@@ -477,8 +582,6 @@ try {
 <?php require_once __DIR__ . '/../includes/header.php'; ?>
 
 <div class="pagina-prescricoes">
-
-    <?php require_once __DIR__ . '/../includes/sidebar.php'; ?>
 
     <main class="conteudo-prescricoes">
 
@@ -576,6 +679,13 @@ try {
                     </button>
                 </div>
 
+                <?php if (empty($unidadesDispensaDisponiveis)): ?>
+                    <div class="alerta-erro">
+                        Não existem unidades configuradas no catálogo da farmácia.
+                        Configure pelo menos uma unidade antes de registar prescrições.
+                    </div>
+                <?php endif; ?>
+
                 <div id="listaMedicamentos">
 
                     <div class="bloco-medicamento">
@@ -601,7 +711,7 @@ try {
                                 <input type="text"
                                        name="dosagem[]"
                                        maxlength="100"
-                                       placeholder="Ex.: conforme indicação clínica"
+                                       placeholder="Indicação clínica"
                                        required>
                             </div>
 
@@ -610,7 +720,7 @@ try {
                                 <input type="text"
                                        name="frequencia[]"
                                        maxlength="150"
-                                       placeholder="Ex.: conforme prescrição"
+                                       placeholder="Conforme indicação clínica"
                                        required>
                             </div>
 
@@ -619,16 +729,31 @@ try {
                                 <input type="text"
                                        name="duracao[]"
                                        maxlength="100"
-                                       placeholder="Ex.: período indicado"
+                                       placeholder="Período indicado"
                                        required>
                             </div>
 
                             <div class="campo-formulario">
-                                <label>Quantidade</label>
-                                <input type="text"
+                                <label>Quantidade a dispensar *</label>
+                                <input type="number"
                                        name="quantidade[]"
-                                       maxlength="100"
-                                       placeholder="Quantidade prescrita">
+                                       min="0.01"
+                                       step="0.01"
+                                       placeholder="Quantidade numérica"
+                                       required>
+                            </div>
+
+                            <div class="campo-formulario">
+                                <label>Unidade de dispensa *</label>
+
+                                <select name="unidade_dispensa[]" required>
+                                    <option value="">Seleccione uma unidade</option>
+                                    <?= $opcoesUnidadesHtml ?>
+                                </select>
+
+                                <small>
+                                    As unidades disponíveis são obtidas do catálogo da farmácia.
+                                </small>
                             </div>
 
                             <div class="campo-formulario campo-completo">
@@ -648,7 +773,7 @@ try {
                     <button
                         type="submit"
                         class="botao-guardar"
-                        <?= empty($consultasDisponiveis) ? 'disabled' : '' ?>
+                        <?= empty($consultasDisponiveis) || empty($unidadesDispensaDisponiveis) ? 'disabled' : '' ?>
                     >
                         Registar prescrição
                     </button>
@@ -766,21 +891,21 @@ try {
                                     </td>
 
                                     <td>
-                <div class="acoes-tabela">
+                                        <div class="acoes-tabela">
 
-                                    <a
-                                        href="detalhes_prescricao.php?id=<?= (int) $p['id_prescricao'] ?>"
-                                        class="botao-ver-consulta"
-                                    >
-                                        Ver prescrição
-                                    </a>
+                                            <a
+                                                href="detalhes_prescricao.php?id=<?= (int) $p['id_prescricao'] ?>"
+                                                class="botao-ver-consulta"
+                                            >
+                                                Ver prescrição
+                                            </a>
 
-                                    <a
-                                        href="detalhes_consulta.php?id=<?= (int) $p['id_consulta'] ?>"
-                                        class="botao-ver-consulta"
-                                    >
-                                        Ver consulta
-                                    </a>
+                                            <a
+                                                href="detalhes_consulta.php?id=<?= (int) $p['id_consulta'] ?>"
+                                                class="botao-ver-consulta"
+                                            >
+                                                Ver consulta
+                                            </a>
 
                                             <?php if ($p['estado'] === 'Activa'): ?>
 
@@ -1258,11 +1383,18 @@ document.addEventListener('DOMContentLoaded', function () {
     const lista = document.getElementById('listaMedicamentos');
     const botaoAdicionar = document.getElementById('adicionarMedicamento');
 
+    // Opções de unidades obtidas do catálogo pelo PHP
+    const opcoesUnidadesHTML = <?= json_encode(
+        $opcoesUnidadesHtml,
+        JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT
+    ) ?>;
+
     function actualizarNumeracao() {
         const blocos = lista.querySelectorAll('.bloco-medicamento');
 
         blocos.forEach(function (bloco, indice) {
             const numero = indice + 1;
+
             bloco.querySelector('.cabecalho-medicamento strong').textContent =
                 'Medicamento ' + numero;
 
@@ -1322,9 +1454,19 @@ document.addEventListener('DOMContentLoaded', function () {
                 </div>
 
                 <div class="campo-formulario">
-                    <label>Quantidade</label>
-                    <input type="text" name="quantidade[]"
-                           maxlength="100">
+                    <label>Quantidade a dispensar *</label>
+                    <input type="number" name="quantidade[]"
+                           min="0.01" step="0.01"
+                           placeholder="Quantidade numérica" required>
+                </div>
+
+                <div class="campo-formulario">
+                    <label>Unidade de dispensa *</label>
+                    <select name="unidade_dispensa[]" required>
+                        <option value="">Seleccione uma unidade</option>
+                        ${opcoesUnidadesHTML}
+                    </select>
+                    <small>Unidades disponíveis no catálogo da farmácia.</small>
                 </div>
 
                 <div class="campo-formulario campo-completo">

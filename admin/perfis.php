@@ -1,10 +1,10 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
 require_admin();
 
 $pageTitle = 'Gestão de Perfis';
+$erro = '';
 
 /*
 |--------------------------------------------------------------------------
@@ -66,18 +66,6 @@ $detalhesPerfis = [
             'Consultar informações necessárias ao atendimento',
             'Gerir facturas e pagamentos conforme autorização',
             'Acompanhar o atendimento dos pacientes'
-        ]
-    ],
-
-    'médico' => [
-        'descricao' => 'Responsável pela prestação de cuidados e gestão da informação clínica.',
-        'permissoes' => [
-            'Consultar a sua agenda',
-            'Consultar informações clínicas dos pacientes autorizados',
-            'Registar diagnósticos e tratamentos',
-            'Consultar histórico clínico autorizado',
-            'Elaborar relatórios clínicos',
-            'Sem acesso a facturas, pagamentos e relatórios financeiros'
         ]
     ],
 
@@ -346,7 +334,7 @@ require_once __DIR__ . '/../includes/header.php';
         <?php foreach ($perfis as $perfil): ?>
 
             <?php
-            $nomePerfil = strtolower(trim($perfil['nome']));
+            $nomePerfil = perfil_chave($perfil['nome']);
             $detalhes = $detalhesPerfis[$nomePerfil] ?? [
                 'descricao' => 'Perfil registado no sistema.',
                 'permissoes' => ['Permissões ainda não documentadas.']

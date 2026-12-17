@@ -1,4 +1,3 @@
-
 <?php
 require_once __DIR__ . '/../includes/bootstrap.php';
 
@@ -6,166 +5,18 @@ require_admin();
 
 $pageTitle = 'Gestão de Pagamentos';
 
-$mensagem = '';
-$pagamentos = [];
+$dados = (new PagamentoController($pdo, 'admin'))->index();
 
-$dataInicio = trim($_GET['data_inicio'] ?? '');
-$dataFim = trim($_GET['data_fim'] ?? '');
-$pesquisa = trim($_GET['pesquisa'] ?? '');
-$formaPagamento = trim($_GET['forma_pagamento'] ?? '');
-
-$formasPermitidas = [
-    'Dinheiro',
-    'POS',
-    'Transferência',
-    'M-Pesa',
-    'e-Mola'
-];
-
-// Validar datas.
-function dataValida($data)
-{
-    if ($data === '') {
-        return true;
-    }
-
-    $partes = explode('-', $data);
-
-    return count($partes) === 3
-        && checkdate(
-            (int) $partes[1],
-            (int) $partes[2],
-            (int) $partes[0]
-        );
-}
-
-if (!dataValida($dataInicio) || !dataValida($dataFim)) {
-    $mensagem = 'Introduza um período de datas válido.';
-    $dataInicio = '';
-    $dataFim = '';
-}
-
-if ($dataInicio !== '' && $dataFim !== '' && $dataInicio > $dataFim) {
-    $mensagem = 'A data inicial não pode ser posterior à data final.';
-    $dataInicio = '';
-    $dataFim = '';
-}
-
-if (
-    $formaPagamento !== ''
-    && !in_array($formaPagamento, $formasPermitidas, true)
-) {
-    $formaPagamento = '';
-}
-
-// Construir filtros.
-$where = [];
-$params = [];
-
-if ($dataInicio !== '') {
-    $where[] = 'pg.data_pagamento >= ?';
-    $params[] = $dataInicio . ' 00:00:00';
-}
-
-if ($dataFim !== '') {
-    $where[] = 'pg.data_pagamento <= ?';
-    $params[] = $dataFim . ' 23:59:59';
-}
-
-if ($pesquisa !== '') {
-    $where[] = "(
-        f.numero_factura LIKE ?
-        OR u.nome LIKE ?
-        OR responsavel.nome LIKE ?
-    )";
-
-    $termo = '%' . $pesquisa . '%';
-
-    $params[] = $termo;
-    $params[] = $termo;
-    $params[] = $termo;
-}
-
-if ($formaPagamento !== '') {
-    $where[] = 'pg.forma_pagamento = ?';
-    $params[] = $formaPagamento;
-}
-
-$whereSQL = $where
-    ? 'WHERE ' . implode(' AND ', $where)
-    : '';
-
-try {
-
-    // Total de pagamentos e valor recebido.
-    $stmt = $pdo->prepare("
-        SELECT
-            COUNT(*) AS quantidade_pagamentos,
-            COALESCE(SUM(pg.valor_pago), 0) AS total_recebido
-        FROM pagamentos pg
-        INNER JOIN facturas f
-            ON f.id_factura = pg.id_factura
-        INNER JOIN pacientes p
-            ON p.id_paciente = f.id_paciente
-        INNER JOIN utilizadores u
-            ON u.id_utilizador = p.id_utilizador
-        LEFT JOIN utilizadores responsavel
-            ON responsavel.id_utilizador = pg.id_utilizador
-        $whereSQL
-    ");
-
-    $stmt->execute($params);
-    $resumo = $stmt->fetch(PDO::FETCH_ASSOC);
-
-    $quantidadePagamentos = (int) $resumo['quantidade_pagamentos'];
-    $totalRecebido = (float) $resumo['total_recebido'];
-
-    // Listagem dos pagamentos.
-    $stmt = $pdo->prepare("
-        SELECT
-            pg.id_pagamento,
-            pg.valor_pago,
-            pg.forma_pagamento,
-            pg.data_pagamento,
-            pg.observacoes,
-
-            f.id_factura,
-            f.numero_factura,
-            f.estado AS estado_factura,
-
-            u.nome AS nome_paciente,
-
-            responsavel.nome AS nome_responsavel
-
-        FROM pagamentos pg
-
-        INNER JOIN facturas f
-            ON f.id_factura = pg.id_factura
-
-        INNER JOIN pacientes p
-            ON p.id_paciente = f.id_paciente
-
-        INNER JOIN utilizadores u
-            ON u.id_utilizador = p.id_utilizador
-
-        LEFT JOIN utilizadores responsavel
-            ON responsavel.id_utilizador = pg.id_utilizador
-
-        $whereSQL
-
-        ORDER BY pg.data_pagamento DESC, pg.id_pagamento DESC
-    ");
-
-    $stmt->execute($params);
-    $pagamentos = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-} catch (PDOException $erro) {
-
-    $mensagem = 'Não foi possível carregar os pagamentos. Verifique a base de dados.';
-    $tipoMensagem = 'danger';
-}
-
-$tipoMensagem = $tipoMensagem ?? 'danger';
+$mensagem = $dados['erro'];
+$tipoMensagem = 'danger';
+$pagamentos = $dados['pagamentos'];
+$quantidadePagamentos = $dados['quantidade'];
+$totalRecebido = $dados['totalRecebido'];
+$formasPermitidas = $dados['formasPermitidas'];
+$pesquisa = $dados['pesquisa'];
+$formaPagamento = $dados['formaPagamento'];
+$dataInicio = $dados['dataInicio'];
+$dataFim = $dados['dataFim'];
 
 require_once __DIR__ . '/../includes/header.php';
 ?>

@@ -1,0 +1,5 @@
+# Não versionar os ficheiros de log.
+*.log
+*.log.*
+!.gitignore
+!.htaccess
